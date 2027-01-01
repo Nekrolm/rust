@@ -809,6 +809,15 @@ impl<'a, 'tcx> Visitor<'tcx> for TypeChecker<'a, 'tcx> {
                             ty::EarlyBinder::bind(self.tcx, f_ty.ty)
                                 .instantiate(self.tcx, args)
                                 .skip_norm_wip()
+                        } else if self.tcx.coroutine_is_durable(def_id)
+                            && (def_id != self.caller_body.source.def_id()
+                                || self.caller_body.coroutine_layout_raw().is_some())
+                        {
+                            self.fail(
+                                location,
+                                format!("Upvar of {parent_ty:?} is only valid in a variant"),
+                            );
+                            return;
                         } else if let Some(&f_ty) = args.as_coroutine().upvar_tys().get(f.index()) {
                             f_ty
                         } else {

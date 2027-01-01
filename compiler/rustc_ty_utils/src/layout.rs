@@ -577,12 +577,16 @@ fn layout_of_uncached<'tcx>(
                 })
                 .try_collect::<IndexVec<_, _>>()?;
 
-            let prefix_layouts = args
-                .as_coroutine()
-                .upvar_tys()
-                .iter()
-                .map(|ty| cx.layout_of(ty))
-                .try_collect::<IndexVec<_, _>>()?;
+            let prefix_layouts = if tcx.coroutine_is_durable(def_id) {
+                // The upvars are fields of the unresumed state.
+                IndexVec::new()
+            } else {
+                args.as_coroutine()
+                    .upvar_tys()
+                    .iter()
+                    .map(|ty| cx.layout_of(ty))
+                    .try_collect::<IndexVec<_, _>>()?
+            };
 
             let layout = cx
                 .calc
@@ -1054,6 +1058,9 @@ fn variant_info_for_coroutine<'tcx>(
     let coroutine = cx.tcx().coroutine_layout(def_id, args).unwrap();
     let upvar_names = cx.tcx().closure_saved_names_of_captured_variables(def_id);
 
+    // The upvars of durable coroutines are fields of the unresumed state.
+    let is_durable = cx.tcx().coroutine_is_durable(def_id);
+
     let mut upvars_size = Size::ZERO;
     let upvar_fields: Vec<_> = args
         .as_coroutine()
@@ -1061,6 +1068,7 @@ fn variant_info_for_coroutine<'tcx>(
         .iter()
         .zip_eq(upvar_names)
         .enumerate()
+        .filter(|_| !is_durable)
         .map(|(field_idx, (_, name))| {
             let field_layout = layout.field(cx, field_idx);
             let offset = layout.fields.offset(field_idx);
@@ -1092,7 +1100,13 @@ fn variant_info_for_coroutine<'tcx>(
                     // The struct is as large as the last field's end
                     variant_size = variant_size.max(offset + field_layout.size);
                     FieldInfo {
-                        kind: FieldKind::CoroutineLocal,
+                        kind: if is_durable
+                            && variant_idx.as_usize() == ty::CoroutineArgs::UNRESUMED
+                        {
+                            FieldKind::Upvar
+                        } else {
+                            FieldKind::CoroutineLocal
+                        },
                         name: field_name.unwrap_or_else(|| {
                             Symbol::intern(&format!(".coroutine_field{}", local.as_usize()))
                         }),

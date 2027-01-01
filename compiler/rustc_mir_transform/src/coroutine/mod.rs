@@ -195,6 +195,9 @@ struct TransformVisitor<'tcx> {
     // The set of locals that have no `StorageLive`/`StorageDead` annotations.
     always_live_locals: DenseBitSet<Local>,
 
+    // Whether upvars are fields of the unresumed state, which is the case for durable coroutines.
+    upvars_in_unresumed: bool,
+
     // New local we just create to hold the `CoroutineState` value.
     new_ret_local: Local,
 
@@ -412,6 +415,18 @@ impl<'tcx> MutVisitor<'tcx> for TransformVisitor<'tcx> {
         // Replace an Local in the remap with a coroutine struct access
         if let Some(&Some((ty, variant_index, idx))) = self.remap.get(place.local) {
             replace_base(place, self.make_field(variant_index, idx, ty), self.tcx);
+        }
+        // After that, all remaining fields of the coroutine are upvars.
+        if self.upvars_in_unresumed
+            && place.local == ty::CAPTURE_STRUCT_LOCAL
+            && let Some(&ProjectionElem::Field(..)) = place.projection.first()
+        {
+            let unresumed = self.tcx.mk_place_downcast_unnamed(
+                Place::from(ty::CAPTURE_STRUCT_LOCAL),
+                VariantIdx::new(CoroutineArgs::UNRESUMED),
+            );
+            let projection = [unresumed.projection.as_slice(), place.projection].concat();
+            place.projection = self.tcx.mk_place_elems(&projection);
         }
         if let Some(new_projection) = self.process_projection(&place.projection, location) {
             place.projection = self.tcx.mk_place_elems(&new_projection);
@@ -1160,8 +1175,12 @@ impl<'tcx> crate::MirPass<'tcx> for StateTransform {
         // Extract locals which are live across suspension point into `layout`
         // `remap` gives a mapping from local indices onto coroutine struct indices
         // `storage_liveness` tells us which locals have live storage at suspension points
-        let (remap, layout, storage_liveness) = compute_layout(tcx, liveness_info, body);
+        let (remap, mut layout, storage_liveness) = compute_layout(tcx, liveness_info, body);
         let durable_layout = durable::build_durable_layout(tcx, body, &remap, &layout);
+        let upvars_in_unresumed = tcx.coroutine_is_durable(body.source.def_id());
+        if upvars_in_unresumed {
+            durable::move_upvars_to_unresumed(tcx, body, &mut layout);
+        }
 
         let can_return = can_return(tcx, body, body.typing_env(tcx));
 
@@ -1181,6 +1200,7 @@ impl<'tcx> crate::MirPass<'tcx> for StateTransform {
             remap,
             storage_liveness,
             always_live_locals,
+            upvars_in_unresumed,
             suspension_points: Vec::new(),
             discr_ty,
             new_ret_local,

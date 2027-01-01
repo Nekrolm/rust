@@ -9,7 +9,7 @@ use rustc_index::Idx;
 use rustc_middle::mir::*;
 use rustc_middle::ty::adjustment::PointerCoercion;
 use rustc_middle::ty::util::{Discr, IntTypeExt};
-use rustc_middle::ty::{self, GenericArgs, Ty, TyCtxt};
+use rustc_middle::ty::{self, CoroutineArgsExt, GenericArgs, Ty, TyCtxt};
 use rustc_mir_dataflow::DropFlagState;
 use rustc_span::{DUMMY_SP, bug, dummy_spanned, span_bug};
 use tracing::{debug, instrument};
@@ -957,12 +957,17 @@ where
 
     #[instrument(level = "debug", skip(self), ret)]
     fn open_drop_for_tuple(&mut self, tys: &[Ty<'tcx>]) -> BasicBlock {
+        self.open_drop_for_fields_of(self.place, tys)
+    }
+
+    /// Drops the fields of `place`, which is `self.place` or a variant of it.
+    fn open_drop_for_fields_of(&mut self, place: Place<'tcx>, tys: &[Ty<'tcx>]) -> BasicBlock {
         let fields = tys
             .iter()
             .enumerate()
             .map(|(i, &ty)| {
                 (
-                    self.tcx().mk_place_field(self.place, FieldIdx::new(i), ty),
+                    self.tcx().mk_place_field(place, FieldIdx::new(i), ty),
                     self.elaborator.field_subpath(self.path, FieldIdx::new(i)),
                 )
             })
@@ -1498,7 +1503,20 @@ where
             // This should only happen for the self argument on the resume function.
             // It effectively only contains upvars until the coroutine transformation runs.
             // See librustc_body/transform/coroutine.rs for more details.
-            ty::Coroutine(_, args) => self.open_drop_for_tuple(args.as_coroutine().upvar_tys()),
+            ty::Coroutine(def_id, args) => {
+                let tcx = self.tcx();
+                // The upvars of durable coroutines are moved into the unresumed state by the
+                // coroutine transformation.
+                let place = if self.elaborator.body().coroutine_layout_raw().is_some()
+                    && tcx.coroutine_is_durable(def_id)
+                {
+                    let unresumed = VariantIdx::from_usize(ty::CoroutineArgs::UNRESUMED);
+                    tcx.mk_place_downcast_unnamed(self.place, unresumed)
+                } else {
+                    self.place
+                };
+                self.open_drop_for_fields_of(place, args.as_coroutine().upvar_tys())
+            }
             ty::Tuple(fields) => self.open_drop_for_tuple(fields),
             ty::Adt(def, args) => self.open_drop_for_adt(def, args),
             ty::Dynamic(..) => self.complete_drop(self.succ, self.unwind),

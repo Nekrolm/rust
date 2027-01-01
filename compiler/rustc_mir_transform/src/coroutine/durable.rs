@@ -10,12 +10,13 @@
 //! - The state transform combines it with the coroutine layout to a [`DurableLayout`]. This is what
 //!   the `Durable` shims are built from.
 
+use itertools::Itertools;
 use rustc_abi::{FieldIdx, VariantIdx};
 use rustc_data_structures::fingerprint::Fingerprint;
 use rustc_data_structures::fx::FxIndexMap;
 use rustc_data_structures::stable_hash::{StableHash, StableHasher};
 use rustc_index::IndexVec;
-use rustc_index::bit_set::DenseBitSet;
+use rustc_index::bit_set::{BitMatrix, DenseBitSet};
 use rustc_middle::mir::interpret::Scalar;
 use rustc_middle::mir::visit::{PlaceContext, Visitor};
 use rustc_middle::mir::*;
@@ -378,6 +379,51 @@ pub(super) fn build_durable_layout<'tcx>(
     }
 
     Some(DurableLayout { variant_fields, body_hash })
+}
+
+/// Makes the upvars fields of the unresumed state.
+///
+/// Usually they are common to all states, and so they have to be valid in all of them. This holds
+/// even after they have been moved, because that does not change them. But a coroutine that has been
+/// restored in a suspended state never had any upvars.
+pub(super) fn move_upvars_to_unresumed<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    layout: &mut CoroutineLayout<'tcx>,
+) {
+    let ty::Coroutine(def_id, args) = body.local_decls[ty::CAPTURE_STRUCT_LOCAL].ty.kind() else {
+        span_bug!(body.span, "expected a coroutine");
+    };
+
+    let locals = layout.field_tys.len();
+    let unresumed = VariantIdx::from_usize(CoroutineArgs::UNRESUMED);
+    let source_info = layout.variant_source_info[unresumed];
+    let names = tcx.closure_saved_names_of_captured_variables(def_id);
+    let upvars = args.as_coroutine().upvar_tys().iter().zip_eq(names).map(|(ty, &name)| {
+        layout.field_tys.push(CoroutineSavedTy {
+            ty,
+            source_info,
+            ignore_for_traits: false,
+            debuginfo_name: Some(name),
+        })
+    });
+    layout.variant_fields[unresumed] = upvars.collect();
+
+    // The coroutine is still in the unresumed state while upvars are moved into locals, which may be
+    // stored in other states. So they must not overlap.
+    let fields = layout.field_tys.len();
+    let mut storage_conflicts = BitMatrix::new(fields, fields);
+    for row in layout.field_tys.indices() {
+        for column in layout.field_tys.indices() {
+            if row.index() >= locals
+                || column.index() >= locals
+                || layout.storage_conflicts.contains(row, column)
+            {
+                storage_conflicts.insert(row, column);
+            }
+        }
+    }
+    layout.storage_conflicts = storage_conflicts;
 }
 
 /// The desugaring of `async fn` moves all upvars into locals before it runs any code of the user, so

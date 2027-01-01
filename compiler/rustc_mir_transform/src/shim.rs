@@ -750,7 +750,13 @@ impl<'tcx> CloneShimBuilder<'tcx> {
         let unwind = self.block(thin_vec![], TerminatorKind::UnwindResume, true);
         // This will get overwritten with a switch once we know the target blocks
         let switch = self.block(thin_vec![], TerminatorKind::Unreachable, false);
-        let unwind = self.clone_fields(dest, src, switch, unwind, args.upvar_tys());
+        // The upvars of durable coroutines are fields of the unresumed state.
+        let upvar_tys = if self.tcx.coroutine_is_durable(coroutine_def_id) {
+            ty::List::empty()
+        } else {
+            args.upvar_tys()
+        };
+        let unwind = self.clone_fields(dest, src, switch, unwind, upvar_tys);
         let target = self.block(thin_vec![], TerminatorKind::Return, false);
         let unreachable = self.block(thin_vec![], TerminatorKind::Unreachable, false);
         let mut cases = Vec::with_capacity(args.state_tys(coroutine_def_id, self.tcx).count());

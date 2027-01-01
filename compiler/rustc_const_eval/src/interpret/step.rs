@@ -340,6 +340,10 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
                 self.copy_op(&ptr, dest)?;
                 return interp_ok(());
             }
+            mir::AggregateKind::Coroutine(def_id, _) if self.tcx.coroutine_is_durable(def_id) => {
+                // The upvars belong to the unresumed state.
+                (FIRST_VARIANT, self.project_downcast(dest, FIRST_VARIANT)?, None)
+            }
             _ => (FIRST_VARIANT, dest.clone(), None),
         };
         if active_field_index.is_some() {

@@ -304,8 +304,9 @@ fn build_coroutine_variant_struct_type_di_node<'ll, 'tcx>(
 
     let variant_layout = coroutine_type_and_layout.for_variant(cx, variant_index);
 
-    let coroutine_args = match coroutine_type_and_layout.ty.kind() {
-        ty::Coroutine(_, args) => args.as_coroutine(),
+    // The upvars of durable coroutines are fields of the unresumed state.
+    let (has_common_fields, coroutine_args) = match coroutine_type_and_layout.ty.kind() {
+        ty::Coroutine(def_id, args) => (!cx.tcx.coroutine_is_durable(def_id), args.as_coroutine()),
         _ => unreachable!(),
     };
 
@@ -355,6 +356,7 @@ fn build_coroutine_variant_struct_type_di_node<'ll, 'tcx>(
                 .iter()
                 .zip(common_upvar_names)
                 .enumerate()
+                .filter(|_| has_common_fields)
                 .map(|(index, (upvar_ty, upvar_name))| {
                     build_field_di_node(
                         cx,

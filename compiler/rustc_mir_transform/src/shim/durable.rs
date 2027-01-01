@@ -242,16 +242,15 @@ impl<'tcx> DurableShimBuilder<'tcx> {
             span_bug!(body.span, "durable coroutine without durable layout");
         };
 
+        let unresumed = VariantIdx::new(CoroutineArgs::UNRESUMED);
+        let unresumed_place = tcx.mk_place_downcast_unnamed(coroutine, unresumed);
         let upvars = self.args.upvar_tys().iter().enumerate().map(|(index, ty)| Field {
-            place: tcx.mk_place_field(coroutine, FieldIdx::new(index), ty),
+            place: tcx.mk_place_field(unresumed_place, FieldIdx::new(index), ty),
             ty,
             drop_flag: None,
         });
-        let mut variants = vec![Variant {
-            index: VariantIdx::new(CoroutineArgs::UNRESUMED),
-            drop_flags: Vec::new(),
-            fields: upvars.collect(),
-        }];
+        let mut variants =
+            vec![Variant { index: unresumed, drop_flags: Vec::new(), fields: upvars.collect() }];
 
         for (index, tys) in self.args.state_tys(self.coroutine_def_id, tcx).enumerate() {
             if index == CoroutineArgs::UNRESUMED || index == CoroutineArgs::POISONED {
@@ -298,7 +297,6 @@ impl<'tcx> DurableShimBuilder<'tcx> {
         let field_tys = self.args.state_tys(self.coroutine_def_id, tcx).flatten();
         let type_layouts: Vec<_> = [self.self_ty]
             .into_iter()
-            .chain(self.args.upvar_tys())
             .chain(field_tys)
             .map(|ty| {
                 let ty = tcx.normalize_erasing_regions(typing_env, ty::Unnormalized::new_wip(ty));

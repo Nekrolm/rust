@@ -7,7 +7,7 @@
 //@ ignore-compare-mode-next-solver (explicit revisions)
 //@[old] compile-flags: -Zvalidate-mir
 //@[next] compile-flags: -Zvalidate-mir -Znext-solver
-//@[opt] compile-flags: -Zvalidate-mir -Copt-level=3
+//@[opt] compile-flags: -Zvalidate-mir -Copt-level=3 -Cdebuginfo=2
 //@ run-pass
 
 #![feature(durable_coroutines)]
