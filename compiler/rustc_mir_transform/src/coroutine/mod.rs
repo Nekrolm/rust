@@ -52,6 +52,7 @@
 
 mod by_move_body;
 mod drop;
+mod durable;
 mod layout;
 
 pub(super) use by_move_body::coroutine_by_move_body_def_id;
@@ -60,6 +61,7 @@ use drop::{
     create_coroutine_drop_shim_proxy_async, elaborate_coroutine_drops, has_async_drops,
     insert_clean_drop,
 };
+pub(super) use durable::{compute_durable_init_state, record_drop_flags};
 pub(super) use layout::mir_coroutine_witnesses;
 use layout::{CoroutineSavedLocals, compute_layout, locals_live_across_suspend_points};
 use rustc_abi::{FieldIdx, VariantIdx};
@@ -1159,6 +1161,7 @@ impl<'tcx> crate::MirPass<'tcx> for StateTransform {
         // `remap` gives a mapping from local indices onto coroutine struct indices
         // `storage_liveness` tells us which locals have live storage at suspension points
         let (remap, layout, storage_liveness) = compute_layout(tcx, liveness_info, body);
+        let durable_layout = durable::build_durable_layout(tcx, body, &remap, &layout);
 
         let can_return = can_return(tcx, body, body.typing_env(tcx));
 
@@ -1221,6 +1224,7 @@ impl<'tcx> crate::MirPass<'tcx> for StateTransform {
         body.coroutine.as_mut().unwrap().yield_ty = None;
         body.coroutine.as_mut().unwrap().resume_ty = None;
         body.coroutine.as_mut().unwrap().coroutine_layout = Some(layout);
+        body.coroutine.as_mut().unwrap().durable_layout = durable_layout;
 
         // Insert `drop(coroutine_struct)` which is used to drop upvars for coroutines in
         // the unresumed state.

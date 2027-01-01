@@ -21,6 +21,17 @@ pub(crate) struct UnconditionalRecursion {
 }
 
 #[derive(Diagnostic)]
+#[diag("`#[durable]` future cannot hold a partially moved value while it is suspended")]
+#[note("the future can only be saved if each value it holds is either intact or moved as a whole")]
+pub(crate) struct DurablePartialMove {
+    #[primary_span]
+    #[label("this value may be partially moved when the future is suspended")]
+    pub span: Span,
+    #[label("the future is suspended here")]
+    pub suspension_span: Span,
+}
+
+#[derive(Diagnostic)]
 #[diag("`{$callee}` is incompatible with `#[rustc_force_inline]`")]
 #[note("incompatible due to: {$reason}")]
 pub(crate) struct InvalidForceInline {

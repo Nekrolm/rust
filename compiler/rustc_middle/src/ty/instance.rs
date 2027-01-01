@@ -177,6 +177,12 @@ pub enum ShimKind<'tcx> {
     /// The `DefId` is for `Clone::clone`, the `Ty` is the type `T` with the builtin `Clone` impl.
     Clone(DefId, Ty<'tcx>),
 
+    /// Compiler-generated `<T as Durable>::save` and `<T as Durable>::restore` implementations.
+    ///
+    /// The `DefId` is for one of these methods, the `Ty` is the type `T`, which is the coroutine of
+    /// a `#[durable] async fn`.
+    Durable(DefId, Ty<'tcx>),
+
     /// Compiler-generated `<T as FnPtr>::as_ptr` implementation.
     ///
     /// Automatically generated for all potentially higher-ranked `fn(I) -> R` types.
@@ -368,6 +374,7 @@ impl<'tcx> ShimKind<'tcx> {
             }
             | ShimKind::DropGlue(def_id, _)
             | ShimKind::Clone(def_id, _)
+            | ShimKind::Durable(def_id, _)
             | ShimKind::FnAddrAsPtr(def_id, _)
             | ShimKind::FnPtrFromPtr(def_id, _)
             | ShimKind::FnStaticInstance(def_id, _)
@@ -393,6 +400,7 @@ impl<'tcx> ShimKind<'tcx> {
             | ShimKind::ConstructCoroutineInClosure { .. }
             | ShimKind::DropGlue(..)
             | ShimKind::Clone(..)
+            | ShimKind::Durable(..)
             | ShimKind::FnAddrAsPtr(..)
             | ShimKind::FnStaticInstance(..)
             | ShimKind::FnStaticAsPtr(..)
@@ -414,6 +422,7 @@ impl<'tcx> ShimKind<'tcx> {
     pub fn has_polymorphic_mir_body(&self) -> bool {
         match *self {
             ShimKind::Clone(..)
+            | ShimKind::Durable(..)
             | ShimKind::ThreadLocal(..)
             | ShimKind::FnPtr(..)
             | ShimKind::FnAddrAsPtr(..)

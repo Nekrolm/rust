@@ -403,6 +403,7 @@ impl<'tcx, P: Printer<'tcx> + std::fmt::Write> Print<P> for ty::ShimKind<'tcx> {
             ty::ShimKind::DropGlue(_, None) => cx.write_str("shim(None)"),
             ty::ShimKind::DropGlue(_, Some(ty)) => cx.write_str(&format!("shim(Some({ty}))")),
             ty::ShimKind::Clone(_, ty) => cx.write_str(&format!("shim({ty})")),
+            ty::ShimKind::Durable(_, ty) => cx.write_str(&format!("shim({ty})")),
             ty::ShimKind::FnAddrAsPtr(_, ty) => cx.write_str(&format!("shim({ty})")),
             ty::ShimKind::FnPtrFromPtr(_, ty) => cx.write_str(&format!("shim({ty})")),
             ty::ShimKind::FnStaticInstance(_, ty) => cx.write_str(&format!("shim({ty})")),

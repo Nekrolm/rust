@@ -690,6 +690,10 @@ pub(crate) fn transform_instance<'tcx>(
         // (i.e., type ids are encoded for them as is).
         ty::InstanceKind::Shim(ty::ShimKind::Clone(..)) => instance,
 
+        // DurableShims (i.e., compiler-generated `Durable` implementations for coroutines): the
+        // trait is not dyn compatible either.
+        ty::InstanceKind::Shim(ty::ShimKind::Durable(..)) => instance,
+
         // FnAddrAsPtrShims, FnPtrFromPtrShims, FnStaticInstanceShims and FnStaticAsPtrShims
         // (i.e., compiler-generated `<T as FnAddr>::as_ptr`, `<T as FnPtr>::from_ptr`,
         // `<T as FnStatic>::INSTANCE` and `<T as FnStatic>::as_fn` implementations): the traits are

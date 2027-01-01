@@ -3,6 +3,7 @@
 use std::fmt::{self, Debug};
 
 use rustc_abi::{FieldIdx, PackCoroutineLayout, VariantIdx};
+use rustc_data_structures::fingerprint::Fingerprint;
 use rustc_errors::ErrorGuaranteed;
 use rustc_index::IndexVec;
 use rustc_index::bit_set::BitMatrix;
@@ -10,7 +11,7 @@ use rustc_macros::{StableHash, TyDecodable, TyEncodable, TypeFoldable, TypeVisit
 use rustc_span::def_id::DefId;
 use rustc_span::{Span, Symbol};
 
-use super::{ConstValue, SourceInfo};
+use super::{ConstValue, Local, SourceInfo};
 use crate::ty::{self, CoroutineArgsExt, Ty};
 
 rustc_index::newtype_index! {
@@ -58,6 +59,79 @@ pub struct CoroutineLayout<'tcx> {
     #[type_foldable(identity)]
     #[type_visitable(ignore)]
     pub pack: PackCoroutineLayout,
+}
+
+/// Describes which parts of the state of a durable coroutine hold a value, for each of its variants.
+///
+/// The layout alone is not enough to save a coroutine: a local that is stored in a variant may have
+/// been moved out of already.
+#[derive(Clone, Debug, PartialEq, Eq, TyEncodable, TyDecodable, StableHash)]
+pub struct DurableLayout {
+    /// Parallel to `CoroutineLayout::variant_fields`. Upvars are not part of this: an `async fn`
+    /// moves all of them into locals before its first suspension point, so they only hold a value
+    /// in the unresumed state.
+    pub variant_fields: IndexVec<VariantIdx, IndexVec<FieldIdx, DurableField>>,
+
+    /// Hash of the coroutine body before the state transform, to recognize changes of its code.
+    pub body_hash: Fingerprint,
+}
+
+/// State of a field of a coroutine variant while the coroutine is suspended.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, TyEncodable, TyDecodable, StableHash)]
+pub enum DurableField {
+    /// The field always holds a value.
+    Init,
+
+    /// The field holds a value only if this other field of the same variant, which is a drop flag,
+    /// is `true`.
+    InitIf(FieldIdx),
+
+    /// The field is a drop flag introduced by drop elaboration. It always holds a `bool`.
+    DropFlag,
+
+    /// The field never holds a value. It is only stored because of drops that are not going to
+    /// happen, because the local has been moved.
+    Uninit,
+}
+
+/// Initialization state of the locals of a durable coroutine at its suspension points.
+///
+/// It is known to drop elaboration, and consumed by the state transform to build a
+/// [`DurableLayout`].
+#[derive(Clone, Debug, TyEncodable, TyDecodable, StableHash)]
+pub struct DurableInitState {
+    /// One element for each suspending block, in the order of blocks. Passes between drop
+    /// elaboration and the state transform may remove blocks and so change their indices, but they
+    /// keep their order.
+    pub suspension_points: Vec<DurableSuspensionPoint>,
+
+    /// All drop flags.
+    pub drop_flags: Vec<Local>,
+}
+
+#[derive(Clone, Debug, TyEncodable, TyDecodable, StableHash)]
+pub struct DurableSuspensionPoint {
+    pub source_info: SourceInfo,
+
+    /// The states of all locals that existed before drop elaboration.
+    pub locals: IndexVec<Local, DurableLocal>,
+}
+
+/// State of a local at a suspension point.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, TyEncodable, TyDecodable, StableHash)]
+pub enum DurableLocal {
+    Init,
+    Uninit,
+    /// Initialized only on some paths to the suspension point. If there is no drop flag then
+    /// nothing uses the local anymore.
+    MaybeInit {
+        drop_flag: Option<Local>,
+    },
+    /// Some parts of the local may have been moved out of, but not all of them.
+    PartiallyInit,
+    /// Everything in the local that needs to be dropped has been moved out of. Its drops have been
+    /// guarded, so that they do not look at what is left of it.
+    Forgotten,
 }
 
 impl Debug for CoroutineLayout<'_> {

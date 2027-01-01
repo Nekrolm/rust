@@ -360,6 +360,7 @@ macro_rules! make_mir_visitor {
                         ty::InstanceKind::Shim(ty::ShimKind::FnPtr(_def_id, ty))
                         | ty::InstanceKind::Shim(ty::ShimKind::DropGlue(_def_id, Some(ty)))
                         | ty::InstanceKind::Shim(ty::ShimKind::Clone(_def_id, ty))
+                        | ty::InstanceKind::Shim(ty::ShimKind::Durable(_def_id, ty))
                         | ty::InstanceKind::Shim(ty::ShimKind::FnAddrAsPtr(_def_id, ty))
                         | ty::InstanceKind::Shim(ty::ShimKind::FnStaticInstance(_def_id, ty))
                         | ty::InstanceKind::Shim(ty::ShimKind::FnStaticAsPtr(_def_id, ty))

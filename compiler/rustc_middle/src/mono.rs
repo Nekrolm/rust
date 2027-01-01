@@ -546,6 +546,7 @@ impl<'tcx> CodegenUnit<'tcx> {
                     | InstanceKind::Shim(ShimKind::ConstructCoroutineInClosure { .. })
                     | InstanceKind::Shim(ShimKind::DropGlue(..))
                     | InstanceKind::Shim(ShimKind::Clone(..))
+                    | InstanceKind::Shim(ShimKind::Durable(..))
                     | InstanceKind::Shim(ShimKind::ThreadLocal(..))
                     | InstanceKind::Shim(ShimKind::FnAddrAsPtr(..))
                     | InstanceKind::Shim(ShimKind::FnPtrFromPtr(..))

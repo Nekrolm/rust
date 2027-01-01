@@ -14,9 +14,9 @@ use rustc_mir_dataflow::{
 use rustc_span::Span;
 use tracing::{debug, instrument};
 
-use crate::PassPolicy;
 use crate::elaborate_drop::{DropElaborator, DropFlagMode, DropStyle, Unwind, elaborate_drop};
 use crate::patch::MirPatch;
+use crate::{PassPolicy, coroutine};
 
 /// During MIR building, Drop terminators are inserted in every place where a drop may occur.
 /// However, in this phase, the presence of these terminators does not guarantee that a destructor
@@ -53,6 +53,8 @@ impl<'tcx> crate::MirPass<'tcx> for ElaborateDrops {
     fn run_pass(&self, tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
         debug!("elaborate_drops({:?} @ {:?})", body.source, body.span);
         let typing_env = body.typing_env(tcx);
+        // This adds guards to some drops of durable coroutines.
+        let mut durable_init_state = coroutine::compute_durable_init_state(tcx, body);
         // For types that do not need dropping, the behaviour is trivial. So we only need to track
         // init/uninit for types that do need dropping.
         let move_data = MoveData::gather_moves(body, tcx, |ty| ty.needs_drop(tcx, typing_env));
@@ -73,7 +75,7 @@ impl<'tcx> crate::MirPass<'tcx> for ElaborateDrops {
                 .into_results_cursor(body);
 
             let drop_flags = IndexVec::from_elem(None, &env.move_data.move_paths);
-            ElaborateDropsCtxt {
+            let (patch, drop_flags) = ElaborateDropsCtxt {
                 tcx,
                 body,
                 env: &env,
@@ -81,9 +83,16 @@ impl<'tcx> crate::MirPass<'tcx> for ElaborateDrops {
                 drop_flags,
                 patch: MirPatch::new(body),
             }
-            .elaborate()
+            .elaborate();
+            if let Some(state) = &mut durable_init_state {
+                coroutine::record_drop_flags(state, &env.move_data, &drop_flags);
+            }
+            patch
         };
         elaborate_patch.apply(body);
+        if let Some(coroutine) = &mut body.coroutine {
+            coroutine.durable_init_state = durable_init_state;
+        }
     }
 
     fn policy(&self, _ctx: &crate::PassCtx<'_>) -> PassPolicy {
@@ -273,8 +282,8 @@ impl<'a, 'tcx> ElaborateDropsCtxt<'a, 'tcx> {
     }
 
     /// create a patch that elaborates all drops in the input
-    /// MIR.
-    fn elaborate(mut self) -> MirPatch<'tcx> {
+    /// MIR. Also returns the drop flags it uses.
+    fn elaborate(mut self) -> (MirPatch<'tcx>, IndexVec<MovePathIndex, Option<Local>>) {
         self.collect_drop_flags();
 
         self.elaborate_drops();
@@ -284,7 +293,7 @@ impl<'a, 'tcx> ElaborateDropsCtxt<'a, 'tcx> {
         self.drop_flags_for_args();
         self.drop_flags_for_locs();
 
-        self.patch
+        (self.patch, self.drop_flags)
     }
 
     fn collect_drop_flags(&mut self) {

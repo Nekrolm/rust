@@ -165,6 +165,18 @@ pub struct CoroutineInfo<'tcx> {
     /// The layout of a coroutine. Produced by the state transformation.
     pub coroutine_layout: Option<CoroutineLayout<'tcx>>,
 
+    /// Initialization state of locals at suspension points, for coroutines of
+    /// `#[durable] async fn`. Produced by drop elaboration, removed by the state transform pass.
+    #[type_foldable(identity)]
+    #[type_visitable(ignore)]
+    pub durable_init_state: Option<DurableInitState>,
+
+    /// What has to be saved in each state, for coroutines of `#[durable] async fn`. This field is
+    /// populated by the state transform pass.
+    #[type_foldable(identity)]
+    #[type_visitable(ignore)]
+    pub durable_layout: Option<DurableLayout>,
+
     /// If this is a coroutine then record the type of source expression that caused this coroutine
     /// to be created.
     pub coroutine_kind: CoroutineKind,
@@ -185,6 +197,8 @@ impl<'tcx> CoroutineInfo<'tcx> {
             coroutine_drop_async: None,
             coroutine_drop_proxy_async: None,
             coroutine_layout: None,
+            durable_init_state: None,
+            durable_layout: None,
         }
     }
 }

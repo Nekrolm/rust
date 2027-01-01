@@ -25,6 +25,7 @@ use crate::{
 };
 
 mod async_destructor_ctor;
+mod durable;
 
 pub(super) fn provide(providers: &mut Providers) {
     providers.mir_shims = |tcx, shim| tcx.arena.alloc(make_shim(tcx, shim));
@@ -132,6 +133,7 @@ fn make_shim<'tcx>(tcx: TyCtxt<'tcx>, shim: ty::ShimKind<'tcx>) -> Body<'tcx> {
         }
         ty::ShimKind::ThreadLocal(..) => build_thread_local_shim(tcx, shim),
         ty::ShimKind::Clone(def_id, ty) => build_clone_shim(tcx, def_id, ty),
+        ty::ShimKind::Durable(def_id, ty) => durable::build_durable_shim(tcx, def_id, ty),
         ty::ShimKind::FnAddrAsPtr(def_id, ty) => build_fn_addr_as_ptr_shim(tcx, def_id, ty),
         ty::ShimKind::FnPtrFromPtr(def_id, ty) => build_fn_ptr_from_ptr_shim(tcx, def_id, ty),
         ty::ShimKind::FnStaticInstance(def_id, ty) => {

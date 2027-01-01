@@ -45,6 +45,9 @@ fn should_recurse<'tcx>(tcx: TyCtxt<'tcx>, callee: ty::Instance<'tcx>) -> bool {
             | ShimKind::FnStaticAsPtr(..),
         ) => return false,
 
+        // The inliner never inlines this shim.
+        InstanceKind::Shim(ShimKind::Durable(..)) => return false,
+
         // FIXME: A not fully instantiated drop shim can cause ICEs if one attempts to
         // have its MIR built. See the discussion in #127030.
         InstanceKind::Shim(

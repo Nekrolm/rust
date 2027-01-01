@@ -812,6 +812,7 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
             | ty::InstanceKind::Shim(ty::ShimKind::FnPtr(..))
             | ty::InstanceKind::Shim(ty::ShimKind::DropGlue(..))
             | ty::InstanceKind::Shim(ty::ShimKind::Clone(..))
+            | ty::InstanceKind::Shim(ty::ShimKind::Durable(..))
             | ty::InstanceKind::Shim(ty::ShimKind::FnAddrAsPtr(..))
             | ty::InstanceKind::Shim(ty::ShimKind::FnStaticInstance(..))
             | ty::InstanceKind::Shim(ty::ShimKind::FnStaticAsPtr(..))

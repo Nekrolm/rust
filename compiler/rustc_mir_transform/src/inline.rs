@@ -752,6 +752,12 @@ fn check_mir_is_available<'tcx, I: Inliner<'tcx>>(
                 Ok(())
             };
         }
+        // This shim contains a hash of the final type of the coroutine, so it can only be built for
+        // fully monomorphic types. Building it also needs the optimized MIR of the coroutine, which
+        // may be the caller. Saving a coroutine is not worth dealing with either of these.
+        InstanceKind::Shim(ShimKind::Durable(..)) => {
+            return Err("implementation limitation -- `Durable` shims are never inlined");
+        }
         InstanceKind::Shim(ShimKind::FutureDropPoll(_, ty, ty2)) => {
             return if ty.still_further_specializable() || ty2.still_further_specializable() {
                 Err("still needs substitution")

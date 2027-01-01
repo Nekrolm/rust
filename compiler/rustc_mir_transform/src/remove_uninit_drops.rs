@@ -72,7 +72,8 @@ impl<'tcx> crate::MirPass<'tcx> for RemoveUninitDrops {
     }
 }
 
-fn is_needs_drop_and_init<'tcx>(
+/// Whether there may be something in `mpi` that still has to be dropped.
+pub(crate) fn is_needs_drop_and_init<'tcx>(
     tcx: TyCtxt<'tcx>,
     typing_env: ty::TypingEnv<'tcx>,
     maybe_inits: &MixedBitSet<MovePathIndex>,
