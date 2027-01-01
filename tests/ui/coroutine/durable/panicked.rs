@@ -23,5 +23,5 @@ fn main() {
     let mut future = panics("a".to_owned());
     assert!(poll(&mut future).is_pending());
     assert!(catch_unwind(AssertUnwindSafe(|| poll(&mut future))).is_err());
-    assert_eq!(save(&future), Err(Error::InvalidState(2)));
+    assert_eq!(save(&future), Err(Error::Panicked));
 }

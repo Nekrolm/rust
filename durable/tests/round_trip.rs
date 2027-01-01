@@ -102,13 +102,29 @@ fn timer_keeps_its_deadline() {
     assert_eq!(poll_once(&mut future), Poll::Ready(deadline));
 }
 
+/// A snapshot from an earlier build. This must not change, unless the version of the format does.
+#[test]
+fn stored_snapshot() {
+    let snapshot = include_bytes!("count.snapshot");
+    let mut future = count("word".to_owned());
+    assert!(poll_once(&mut future).is_pending());
+    assert_eq!(
+        save(&future).unwrap().escape_ascii().to_string(),
+        snapshot.escape_ascii().to_string()
+    );
+    assert_eq!(block_on(unsafe { restore_like(count, snapshot).unwrap() }), 4);
+}
+
 #[test]
 fn rejected_snapshots() {
     let snapshot = save(&count("a".to_owned())).unwrap();
     let restore = |snapshot: &[u8]| unsafe { restore_like(count, snapshot) }.err();
 
     assert!(restore(&snapshot).is_none());
-    assert!(matches!(unsafe { restore_like(report, &snapshot) }.err(), Some(Error::HashMismatch)));
+    assert!(matches!(
+        unsafe { restore_like(report, &snapshot) }.err(),
+        Some(Error::FunctionMismatch { .. })
+    ));
     for len in 0..snapshot.len() {
         assert!(matches!(restore(&snapshot[..len]), Some(Error::UnexpectedEnd)));
     }

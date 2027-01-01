@@ -52,6 +52,20 @@ LL | |     value.push_str(&suffix);
 LL | | }
    | |_- within this `async` fn body
 
-error: aborting due to 4 previous errors
+error[E0626]: borrow may still be in use when `async` fn body yields
+  --> $DIR/borrow-across-await.rs:61:11
+   |
+LL |   async fn match_guard(value: u32) -> u32 {
+   |  _________________________________________-
+LL | |     match value {
+   | |           ^^^^^
+LL | |
+LL | |         0 if std::future::ready(true).await => 1,
+   | |                                       ----- possible yield occurs here
+...  |
+LL | | }
+   | |_- within this `async` fn body
+
+error: aborting due to 5 previous errors
 
 For more information about this error, try `rustc --explain E0626`.

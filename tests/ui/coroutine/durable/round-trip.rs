@@ -105,6 +105,6 @@ fn main() {
     let mut future = nested("a".to_owned(), 0);
     assert_eq!(poll(&mut future), Poll::Ready("a: a 0".to_owned()));
     let tokens = save(&future).unwrap();
-    assert_eq!(tokens.len(), 1);
+    assert_eq!(tokens.len(), 2);
     drop(restore(|| nested(String::new(), 0), tokens).unwrap());
 }

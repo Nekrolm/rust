@@ -12,9 +12,7 @@
 
 use itertools::Itertools;
 use rustc_abi::{FieldIdx, VariantIdx};
-use rustc_data_structures::fingerprint::Fingerprint;
 use rustc_data_structures::fx::{FxIndexMap, FxIndexSet};
-use rustc_data_structures::stable_hash::{StableHash, StableHasher};
 use rustc_index::IndexVec;
 use rustc_index::bit_set::{BitMatrix, DenseBitSet, MixedBitSet};
 use rustc_middle::mir::interpret::Scalar;
@@ -26,11 +24,15 @@ use rustc_mir_dataflow::move_paths::{LookupResult, MoveData, MovePathIndex};
 use rustc_mir_dataflow::{
     Analysis, MaybeReachable, ResultsCursor, move_path_children_matching, on_all_children_bits,
 };
-use rustc_span::span_bug;
+use rustc_span::{Symbol, span_bug, sym};
 use tracing::instrument;
 
 use crate::diagnostics;
 use crate::patch::MirPatch;
+
+mod names;
+
+use names::Names;
 
 /// Computes which locals are initialized at the suspension points of `body`, if it is the body of a
 /// durable coroutine. This has to run on the MIR before drop elaboration. See
@@ -73,7 +75,7 @@ pub(crate) fn compute_durable_init_state<'tcx>(
                     stored: Local::from_usize(new_locals.next().unwrap()),
                     suspended_at: Vec::new(),
                 };
-                drop_flags.extend([guard.intact, guard.stored]);
+                drop_flags.extend([(guard.intact, local), (guard.stored, local)]);
                 guard
             });
             guard.suspended_at.push(body.terminator_loc(block));
@@ -618,7 +620,11 @@ pub(crate) fn record_drop_flags<'tcx>(
     move_data: &MoveData<'tcx>,
     drop_flags: &IndexVec<MovePathIndex, Option<Local>>,
 ) {
-    state.drop_flags.extend(drop_flags.iter().copied().flatten());
+    for (path, flag) in drop_flags.iter_enumerated() {
+        if let Some(flag) = *flag {
+            state.drop_flags.push((flag, move_data.move_paths[path].place.local));
+        }
+    }
 
     for suspension_point in &mut state.suspension_points {
         for (local, state) in suspension_point.locals.iter_enumerated_mut() {
@@ -700,12 +706,6 @@ pub(super) fn build_durable_layout<'tcx>(
 ) -> Option<DurableLayout> {
     let init_state = body.coroutine.as_mut().unwrap().durable_init_state.take()?;
 
-    let body_hash: Fingerprint = tcx.with_stable_hashing_context(|mut hcx| {
-        let mut hasher = StableHasher::new();
-        hcx.while_hashing_spans(false, |hcx| body.stable_hash(hcx, &mut hasher));
-        hasher.finish()
-    });
-
     if let Some(guar) = body.tainted_by_errors {
         // There may be values in all kinds of states after borrowck errors.
         tcx.dcx().span_delayed_bug(body.span, format!("tainted durable coroutine: {guar:?}"));
@@ -738,6 +738,14 @@ pub(super) fn build_durable_layout<'tcx>(
     let mut variant_fields: IndexVec<VariantIdx, IndexVec<FieldIdx, DurableField>> =
         IndexVec::from_elem_n(IndexVec::new(), CoroutineArgs::RESERVED_VARIANTS);
 
+    let names = Names::new(tcx, body.source.def_id().expect_local());
+    let yield_spans: Vec<_> = suspending_blocks.iter().map(|(_, info)| info.span).collect();
+    // The names of the reserved variants cannot be confused with those of functions.
+    let mut variant_names: IndexVec<VariantIdx, Symbol> =
+        IndexVec::from_raw(vec![sym::durable_start, sym::durable_done, sym::durable_poisoned]);
+    assert_eq!(variant_names.len(), CoroutineArgs::RESERVED_VARIANTS);
+    variant_names.extend(names.suspension_points(&yield_spans));
+
     let mut partial_moves = Vec::new();
     for ((block, source_info), suspension_point) in
         suspending_blocks.into_iter().zip(&init_state.suspension_points)
@@ -746,30 +754,61 @@ pub(super) fn build_durable_layout<'tcx>(
         let states = &suspension_point.locals;
 
         let local_of_field = |saved_local: CoroutineSavedLocal| saved_locals[saved_local].unwrap();
+        let field_of_local = |local: Local| {
+            layout.variant_fields[variant]
+                .iter_enumerated()
+                .find_map(|(field, &other)| (local_of_field(other) == local).then_some(field))
+        };
+        let owner_of_flag = |local: Local| {
+            init_state.drop_flags.iter().find_map(|&(flag, owner)| (flag == local).then_some(owner))
+        };
+
+        let has_name = |local: Local| {
+            owner_of_flag(local).is_none()
+                && !matches!(states.get(local), Some(DurableLocal::Uninit))
+        };
+        let named_locals: Vec<Local> = layout.variant_fields[variant]
+            .iter()
+            .map(|&saved_local| local_of_field(saved_local))
+            .filter(|local| has_name(*local))
+            .collect();
+        let mut local_names = names.locals(body, &named_locals).into_iter();
+
         let fields = layout.variant_fields[variant].iter().map(|&saved_local| {
             let local: Local = local_of_field(saved_local);
-            if init_state.drop_flags.contains(&local) {
-                return DurableField::DropFlag;
+            let span = body.local_decls[local].source_info.span;
+            if let Some(owner) = owner_of_flag(local) {
+                return DurableField::DropFlag(match states.get(owner) {
+                    Some(DurableLocal::Init) => DurableDropFlag::Known(true),
+                    // For partial moves there is going to be an error.
+                    Some(DurableLocal::Uninit | DurableLocal::PartiallyInit) => {
+                        DurableDropFlag::Known(false)
+                    }
+                    // Without the owner there would be nothing to drop.
+                    state @ (None | Some(DurableLocal::MaybeInit { .. })) => {
+                        let Some(owner) = field_of_local(owner) else {
+                            span_bug!(span, "drop flag of {owner:?}, which is {state:?}, is stored at {block:?} without it");
+                        };
+                        DurableDropFlag::IsInit(owner)
+                    }
+                });
             }
 
-            let span = body.local_decls[local].source_info.span;
+            let mut name = || local_names.next().unwrap();
             match states.get(local) {
-                Some(DurableLocal::Init) => DurableField::Init,
+                Some(DurableLocal::Init) => DurableField::Init { name: name() },
                 // If these have been moved then there still may be a drop for paths where they were
                 // not. Liveness does not know that its drop flag is never set.
                 Some(DurableLocal::Uninit) => DurableField::Uninit,
                 Some(DurableLocal::MaybeInit { drop_flag: Some(flag) }) => {
-                    let flag = layout.variant_fields[variant]
-                        .iter_enumerated()
-                        .find(|&(_, &other)| local_of_field(other) == *flag);
-                    let Some((flag, _)) = flag else {
+                    let Some(flag) = field_of_local(*flag) else {
                         span_bug!(span, "drop flag of {local:?} is not stored at {block:?}");
                     };
-                    DurableField::InitIf(flag)
+                    DurableField::InitIf { name: name(), flag }
                 }
                 Some(DurableLocal::PartiallyInit) => {
                     partial_moves.push((span, source_info.span));
-                    DurableField::Init
+                    DurableField::Init { name: name() }
                 }
                 state @ (None | Some(DurableLocal::MaybeInit { drop_flag: None })) => {
                     span_bug!(span, "{local:?} is stored at {block:?}, but it is {state:?}");
@@ -786,7 +825,14 @@ pub(super) fn build_durable_layout<'tcx>(
         body.tainted_by_errors = Some(guar);
     }
 
-    Some(DurableLayout { variant_fields, body_hash })
+    let upvar_names = tcx.closure_saved_names_of_captured_variables(body.source.def_id());
+    let hash = names.source_hash();
+    Some(DurableLayout {
+        variant_fields,
+        variant_names,
+        upvar_names: names::unique_names(upvar_names.iter().map(Symbol::to_string).collect()),
+        source_hash: [hash as u64, (hash >> 64) as u64],
+    })
 }
 
 /// Makes the upvars fields of the unresumed state.
@@ -807,12 +853,13 @@ pub(super) fn move_upvars_to_unresumed<'tcx>(
     let unresumed = VariantIdx::from_usize(CoroutineArgs::UNRESUMED);
     let source_info = layout.variant_source_info[unresumed];
     let names = tcx.closure_saved_names_of_captured_variables(def_id);
-    let upvars = args.as_coroutine().upvar_tys().iter().zip_eq(names).map(|(ty, &name)| {
+    let upvars = args.as_coroutine().upvar_tys().iter().enumerate().map(|(index, ty)| {
         layout.field_tys.push(CoroutineSavedTy {
             ty,
             source_info,
             ignore_for_traits: false,
-            debuginfo_name: Some(name),
+            // There are no names if the body has type errors.
+            debuginfo_name: names.get(FieldIdx::from_usize(index)).copied(),
         })
     });
     layout.variant_fields[unresumed] = upvars.collect();

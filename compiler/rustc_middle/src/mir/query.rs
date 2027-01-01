@@ -3,7 +3,6 @@
 use std::fmt::{self, Debug};
 
 use rustc_abi::{FieldIdx, PackCoroutineLayout, VariantIdx};
-use rustc_data_structures::fingerprint::Fingerprint;
 use rustc_errors::ErrorGuaranteed;
 use rustc_index::IndexVec;
 use rustc_index::bit_set::BitMatrix;
@@ -72,26 +71,42 @@ pub struct DurableLayout {
     /// in the unresumed state.
     pub variant_fields: IndexVec<VariantIdx, IndexVec<FieldIdx, DurableField>>,
 
-    /// Hash of the coroutine body before the state transform, to recognize changes of its code.
-    pub body_hash: Fingerprint,
+    /// The names of the states. Apart from the reserved variants these are suspension points.
+    pub variant_names: IndexVec<VariantIdx, Symbol>,
+
+    /// Names of the upvars, which are the fields of the unresumed variant.
+    pub upvar_names: Vec<Symbol>,
+
+    /// Hash of the source of the function. It is the same for all platforms, build options and
+    /// compilers.
+    pub source_hash: [u64; 2],
 }
 
 /// State of a field of a coroutine variant while the coroutine is suspended.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, TyEncodable, TyDecodable, StableHash)]
 pub enum DurableField {
     /// The field always holds a value.
-    Init,
+    Init { name: Symbol },
 
     /// The field holds a value only if this other field of the same variant, which is a drop flag,
     /// is `true`.
-    InitIf(FieldIdx),
+    InitIf { name: Symbol, flag: FieldIdx },
 
-    /// The field is a drop flag introduced by drop elaboration. It always holds a `bool`.
-    DropFlag,
+    /// The field is a drop flag introduced by drop elaboration. It always holds a `bool`. This is
+    /// not saved, because it follows from which values are present.
+    DropFlag(DurableDropFlag),
 
     /// The field never holds a value. It is only stored because of drops that are not going to
     /// happen, because the local has been moved.
     Uninit,
+}
+
+/// The value of a drop flag while the coroutine is suspended.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, TyEncodable, TyDecodable, StableHash)]
+pub enum DurableDropFlag {
+    Known(bool),
+    /// Whether this other field of the same variant, which is `InitIf`, holds a value.
+    IsInit(FieldIdx),
 }
 
 /// Initialization state of the locals of a durable coroutine at its suspension points.
@@ -105,8 +120,8 @@ pub struct DurableInitState {
     /// keep their order.
     pub suspension_points: Vec<DurableSuspensionPoint>,
 
-    /// All drop flags.
-    pub drop_flags: Vec<Local>,
+    /// All drop flags, together with the local that they or one of its parts belong to.
+    pub drop_flags: Vec<(Local, Local)>,
 }
 
 #[derive(Clone, Debug, TyEncodable, TyDecodable, StableHash)]

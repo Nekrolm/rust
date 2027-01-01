@@ -7,7 +7,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use crate::{Durable, Error, Sink, Source, read_array, restore_value};
+use crate::{Durable, Error, Reader, Writer, restore_value};
 
 /// A durable future on the heap. Recursive functions need this.
 #[must_use = "futures do nothing unless polled"]
@@ -27,11 +27,11 @@ impl<F: Future> Future for Boxed<F> {
 }
 
 unsafe impl<F: Durable> Durable for Boxed<F> {
-    fn save(&self, out: &mut dyn Sink) -> Result<(), Error> {
+    fn save(&self, out: &mut Writer) -> Result<(), Error> {
         F::save(&self.0, out)
     }
 
-    unsafe fn restore(slot: *mut Self, src: &mut dyn Source) -> Result<(), Error> {
+    unsafe fn restore(slot: *mut Self, src: &mut Reader<'_>) -> Result<(), Error> {
         let mut future = Box::<F>::new_uninit();
         // SAFETY: The inner slot is valid, and it is initialized if this succeeds. The rest is
         // guaranteed by the caller.
@@ -72,28 +72,35 @@ impl<F: Future + Unpin> MaybeDone<F> {
 }
 
 unsafe impl<F: Future<Output: Durable> + Durable> Durable for MaybeDone<F> {
-    fn save(&self, out: &mut dyn Sink) -> Result<(), Error> {
+    fn save(&self, out: &mut Writer) -> Result<(), Error> {
         match self {
             MaybeDone::Pending(future) => {
-                out.write_all(&[0])?;
+                out.write_array(2);
+                out.write("pending")?;
                 future.save(out)
             }
             MaybeDone::Done(output) => {
-                out.write_all(&[1])?;
+                out.write_array(2);
+                out.write("done")?;
                 output.save(out)
             }
-            MaybeDone::Gone => out.write_all(&[2]),
+            MaybeDone::Gone => {
+                out.write_array(1);
+                out.write("gone")
+            }
         }
     }
 
-    unsafe fn restore(slot: *mut Self, src: &mut dyn Source) -> Result<(), Error> {
+    unsafe fn restore(slot: *mut Self, src: &mut Reader<'_>) -> Result<(), Error> {
+        let len = src.read_array()?;
+        let state: String = src.read()?;
         // SAFETY: Guaranteed by the caller.
         unsafe {
-            slot.write(match read_array(src)? {
-                [0] => MaybeDone::Pending(restore_value(src)?),
-                [1] => MaybeDone::Done(restore_value(src)?),
-                [2] => MaybeDone::Gone,
-                [state] => return Err(Error::InvalidState(state.into())),
+            slot.write(match (&*state, len) {
+                ("pending", 2) => MaybeDone::Pending(restore_value(src)?),
+                ("done", 2) => MaybeDone::Done(restore_value(src)?),
+                ("gone", 1) => MaybeDone::Gone,
+                _ => return Err(Error::Malformed),
             });
         }
         Ok(())
@@ -139,12 +146,16 @@ where
     A: Future<Output: Durable> + Durable,
     B: Future<Output: Durable> + Durable,
 {
-    fn save(&self, out: &mut dyn Sink) -> Result<(), Error> {
+    fn save(&self, out: &mut Writer) -> Result<(), Error> {
+        out.write_array(2);
         self.a.save(out)?;
         self.b.save(out)
     }
 
-    unsafe fn restore(slot: *mut Self, src: &mut dyn Source) -> Result<(), Error> {
+    unsafe fn restore(slot: *mut Self, src: &mut Reader<'_>) -> Result<(), Error> {
+        if src.read_array()? != 2 {
+            return Err(Error::Malformed);
+        }
         // SAFETY: Guaranteed by the caller.
         unsafe { slot.write(Join { a: restore_value(src)?, b: restore_value(src)? }) };
         Ok(())
@@ -184,13 +195,13 @@ impl<F: Future + Unpin> Future for JoinAll<F> {
 }
 
 unsafe impl<F: Future<Output: Durable> + Durable> Durable for JoinAll<F> {
-    fn save(&self, out: &mut dyn Sink) -> Result<(), Error> {
-        out.write_all(&(self.0.len() as u64).to_le_bytes())?;
+    fn save(&self, out: &mut Writer) -> Result<(), Error> {
+        out.write_array(self.0.len());
         self.0.iter().try_for_each(|future| future.save(out))
     }
 
-    unsafe fn restore(slot: *mut Self, src: &mut dyn Source) -> Result<(), Error> {
-        let len = u64::from_le_bytes(read_array(src)?);
+    unsafe fn restore(slot: *mut Self, src: &mut Reader<'_>) -> Result<(), Error> {
+        let len = src.read_array()?;
         // SAFETY: Guaranteed by the caller.
         unsafe {
             let futures: Result<_, _> = (0..len).map(|_| restore_value(src)).collect();

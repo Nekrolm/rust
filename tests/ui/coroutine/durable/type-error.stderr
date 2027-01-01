@@ -1,0 +1,9 @@
+error[E0063]: missing field `b` in initializer of `Struct`
+  --> $DIR/type-error.rs:18:17
+   |
+LL |     let value = Struct { a };
+   |                 ^^^^^^ missing `b`
+
+error: aborting due to 1 previous error
+
+For more information about this error, try `rustc --explain E0063`.
