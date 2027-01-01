@@ -33,6 +33,9 @@
 //! `DeserializeOwned`, and to the futures of other durable functions. Borrows across an `.await` are
 //! an error.
 //!
+//! Containers of futures, like `Pin<Box<F>>` and `Vec<F>`, are not serializable. Use [`boxed`],
+//! [`join`] and [`join_all`] instead.
+//!
 //! # What a snapshot is good for
 //!
 //! A snapshot can only be restored by the same binary. It contains a hash that catches different
@@ -42,11 +45,12 @@
 //! Everything that happened after the snapshot was taken will happen again when it is restored. So
 //! side effects between two suspension points have to be idempotent.
 
-#![feature(lang_items, tuple_trait, unboxed_closures)]
+#![feature(lang_items, rustc_attrs, tuple_trait, unboxed_closures)]
 #![allow(internal_features)]
 
 use std::future::Future;
 use std::marker::Tuple;
+use std::mem::MaybeUninit;
 use std::pin::pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
@@ -55,8 +59,10 @@ use std::{fmt, thread};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+mod combinators;
 mod time;
 
+pub use combinators::{Boxed, Join, JoinAll, boxed, join, join_all};
 pub use time::{Sleep, sleep, sleep_until};
 
 /// Where the state of a future is written to.
@@ -123,11 +129,13 @@ impl std::error::Error for Error {}
 /// # Safety
 ///
 /// If `restore` returns `Ok`, it must have initialized the slot.
+#[rustc_coinductive]
 #[lang = "durable"]
 #[diagnostic::on_unimplemented(
     message = "`{Self}` cannot be saved in a durable future",
     note = "values that are alive across an `.await` of a durable future have to implement \
-            `Serialize` and `DeserializeOwned`, or be the future of another `#[durable] async fn`"
+            `Serialize` and `DeserializeOwned`, or be the future of another `#[durable] async fn`",
+    note = "references cannot be saved, so a borrow has to end before the `.await`"
 )]
 pub unsafe trait Durable: Sized {
     #[lang = "durable_save"]
@@ -145,6 +153,7 @@ pub unsafe trait Durable: Sized {
 }
 
 /// Values are prefixed with their size.
+#[diagnostic::do_not_recommend]
 unsafe impl<T: Serialize + DeserializeOwned> Durable for T {
     fn save(&self, out: &mut dyn Sink) -> Result<(), Error> {
         let bytes = postcard::to_allocvec(self).map_err(Error::Value)?;
@@ -167,6 +176,20 @@ unsafe impl<T: Serialize + DeserializeOwned> Durable for T {
 
 fn read_array<const N: usize>(src: &mut dyn Source) -> Result<[u8; N], Error> {
     Ok(src.read(N)?.try_into().unwrap())
+}
+
+/// Reads a value that implements [`Durable`].
+///
+/// # Safety
+///
+/// See [`Durable::restore`].
+unsafe fn restore_value<T: Durable>(src: &mut dyn Source) -> Result<T, Error> {
+    let mut slot = MaybeUninit::uninit();
+    // SAFETY: The slot is valid, and it is initialized if this succeeds.
+    unsafe {
+        T::restore(slot.as_mut_ptr(), src)?;
+        Ok(slot.assume_init())
+    }
 }
 
 // The following functions are called by the implementations that the compiler generates.
