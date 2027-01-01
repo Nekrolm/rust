@@ -3,7 +3,7 @@
 //! A minimal library side of `#[durable] async fn`: the lang items that the compiler needs, and
 //! a few types to test it with. The state is a list of tokens, so that tests can look at it.
 
-#![feature(lang_items)]
+#![feature(array_try_from_fn, lang_items)]
 
 use std::future::Future;
 use std::mem::MaybeUninit;
@@ -129,6 +129,17 @@ unsafe impl<A: Durable, B: Durable> Durable for (A, B) {
 
     unsafe fn restore(slot: *mut Self, src: &mut dyn Source) -> Result<(), Error> {
         unsafe { slot.write((restore_value(src)?, restore_value(src)?)) };
+        Ok(())
+    }
+}
+
+unsafe impl<T: Durable, const N: usize> Durable for [T; N] {
+    fn save(&self, out: &mut dyn Sink) -> Result<(), Error> {
+        self.iter().try_for_each(|value| value.save(out))
+    }
+
+    unsafe fn restore(slot: *mut Self, src: &mut dyn Source) -> Result<(), Error> {
+        unsafe { slot.write(std::array::try_from_fn(|_| restore_value(src))?) };
         Ok(())
     }
 }

@@ -129,9 +129,6 @@ pub enum DurableLocal {
     },
     /// Some parts of the local may have been moved out of, but not all of them.
     PartiallyInit,
-    /// Everything in the local that needs to be dropped has been moved out of. Its drops have been
-    /// guarded, so that they do not look at what is left of it.
-    Forgotten,
 }
 
 impl Debug for CoroutineLayout<'_> {

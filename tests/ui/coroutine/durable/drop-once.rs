@@ -156,7 +156,66 @@ fn test_contents_moved() {
     }
 }
 
+/// Whether the contents have been moved depends on the arguments. What has not been moved yet has
+/// to be dropped if this panics in the middle of it.
+#[durable]
+async fn contents_maybe_moved(
+    option: Option<Tracked>,
+    pair: (Tracked, Tracked),
+    take: bool,
+    panics: bool,
+) {
+    yield_now().await;
+    if take {
+        if let Some(_moved) = option {
+            yield_now().await;
+        }
+        let _b = pair.0;
+        if panics {
+            panic!("half of it is moved");
+        }
+        let _c = pair.1;
+    }
+    yield_now().await;
+}
+
+fn test_contents_maybe_moved() {
+    for (take, panics, polls, expected) in [
+        (false, false, 1, &[0, 1, 2][..]),
+        (false, false, 2, &[0, 1, 2]),
+        (true, false, 1, &[0, 1, 2]),
+        (true, false, 2, &[0, 1, 2]),
+        (true, false, 3, &[]),
+        (true, true, 1, &[0, 1, 2]),
+        (true, true, 2, &[0, 1, 2]),
+    ] {
+        let make = || {
+            let pair = (Tracked::new(1), Tracked::new(2));
+            contents_maybe_moved(Some(Tracked::new(0)), pair, take, panics)
+        };
+        for finish_it in [false, true] {
+            let mut future = make();
+            for _ in 0..polls {
+                assert!(poll(&mut future).is_pending());
+            }
+            let tokens = save(&future).unwrap();
+            drop(future);
+            assert_eq!(alive(), []);
+            let future = restore(make, tokens).unwrap();
+            assert_eq!(alive(), expected);
+            if finish_it {
+                let result = catch_unwind(AssertUnwindSafe(|| finish(future)));
+                assert_eq!(result.is_err(), panics);
+            } else {
+                drop(future);
+            }
+            assert_eq!(alive(), []);
+        }
+    }
+}
+
 fn main() {
+    test_contents_maybe_moved();
     test_contents_moved();
     test(false, 0, &[0, 1]);
     test(false, 1, &[0, 1, 2, 3]);

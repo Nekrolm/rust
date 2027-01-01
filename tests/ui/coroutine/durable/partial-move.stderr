@@ -32,15 +32,26 @@ LL |     yield_now().await;
    = note: the future can only be saved if each value it holds is either intact or moved as a whole
 
 error: `#[durable]` future cannot hold a partially moved value while it is suspended
-  --> $DIR/partial-move.rs:52:29
+  --> $DIR/partial-move.rs:52:27
    |
-LL | async fn maybe_destructured(pair: (String, String), c: bool) {
-   |                             ^^^^ this value may be partially moved when the future is suspended
+LL | async fn maybe_one_of_two(pair: (String, String), which: u32) {
+   |                           ^^^^ this value may be partially moved when the future is suspended
 ...
 LL |     yield_now().await;
    |                 ----- the future is suspended here
    |
    = note: the future can only be saved if each value it holds is either intact or moved as a whole
 
-error: aborting due to 4 previous errors
+error: `#[durable]` future cannot hold a partially moved value while it is suspended
+  --> $DIR/partial-move.rs:64:22
+   |
+LL | async fn other_field(pair: (Option<String>, Option<String>)) {
+   |                      ^^^^ this value may be partially moved when the future is suspended
+...
+LL |     yield_now().await;
+   |                 ----- the future is suspended here
+   |
+   = note: the future can only be saved if each value it holds is either intact or moved as a whole
+
+error: aborting due to 5 previous errors
 

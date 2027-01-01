@@ -13,27 +13,28 @@
 use itertools::Itertools;
 use rustc_abi::{FieldIdx, VariantIdx};
 use rustc_data_structures::fingerprint::Fingerprint;
-use rustc_data_structures::fx::FxIndexMap;
+use rustc_data_structures::fx::{FxIndexMap, FxIndexSet};
 use rustc_data_structures::stable_hash::{StableHash, StableHasher};
 use rustc_index::IndexVec;
-use rustc_index::bit_set::{BitMatrix, DenseBitSet};
+use rustc_index::bit_set::{BitMatrix, DenseBitSet, MixedBitSet};
 use rustc_middle::mir::interpret::Scalar;
 use rustc_middle::mir::visit::{PlaceContext, Visitor};
 use rustc_middle::mir::*;
 use rustc_middle::ty::{self, CoroutineArgs, CoroutineArgsExt, Ty, TyCtxt};
 use rustc_mir_dataflow::impls::{MaybeInitializedPlaces, MaybeUninitializedPlaces};
-use rustc_mir_dataflow::move_paths::{MoveData, MovePathIndex};
-use rustc_mir_dataflow::{Analysis, MaybeReachable, on_all_children_bits};
+use rustc_mir_dataflow::move_paths::{LookupResult, MoveData, MovePathIndex};
+use rustc_mir_dataflow::{
+    Analysis, MaybeReachable, ResultsCursor, move_path_children_matching, on_all_children_bits,
+};
 use rustc_span::span_bug;
 use tracing::instrument;
 
 use crate::diagnostics;
 use crate::patch::MirPatch;
-use crate::remove_uninit_drops::is_needs_drop_and_init;
 
 /// Computes which locals are initialized at the suspension points of `body`, if it is the body of a
 /// durable coroutine. This has to run on the MIR before drop elaboration. See
-/// [`forget_moved_contents`] for how it changes `body`.
+/// [`guard_moved_contents`] for how it changes `body`.
 #[instrument(level = "debug", skip(tcx, body), ret)]
 pub(crate) fn compute_durable_init_state<'tcx>(
     tcx: TyCtxt<'tcx>,
@@ -46,55 +47,40 @@ pub(crate) fn compute_durable_init_state<'tcx>(
     // Drop elaboration does not care about types without drop glue. However, parts of them may have
     // been moved as well, so we have to track them here.
     let move_data = MoveData::gather_moves(body, tcx, |_| true);
-    let mut inits = MaybeInitializedPlaces::new(tcx, body, &move_data)
-        .exclude_inactive_in_otherwise()
-        .skipping_unreachable_unwind()
-        .iterate_to_fixpoint(tcx, body, Some("durable"))
-        .into_results_cursor(body);
-    let mut uninits = MaybeUninitializedPlaces::new(tcx, body, &move_data)
-        .mark_inactive_variants_as_uninit()
-        .iterate_to_fixpoint(tcx, body, Some("durable"))
-        .into_results_cursor(body);
+    let mut analysis = InitAnalysis::new(tcx, body, &move_data);
 
-    let typing_env = body.typing_env(tcx);
     let mut suspension_points = Vec::new();
-    let mut forgotten = Vec::new();
+    let mut guards: FxIndexMap<Local, Guard> = FxIndexMap::default();
+    let mut drop_flags = Vec::new();
+    let mut new_locals = body.local_decls.len()..;
     for (block, data) in body.basic_blocks.iter_enumerated() {
         let TerminatorKind::Yield { .. } = data.terminator.kind else { continue };
 
-        let loc = body.terminator_loc(block);
-        inits.seek_before_primary_effect(loc);
-        uninits.seek_before_primary_effect(loc);
-
+        analysis.seek_before_terminator(block);
         let locals = body.local_decls.indices().map(|local| {
-            // Only temporaries of `Derefer` have no move path, and they are never stored.
-            let Some(path) = move_data.rev_lookup.find_local(local) else {
-                return DurableLocal::Uninit;
+            let intact = match analysis.local_state(block, local) {
+                LocalState::Init => return DurableLocal::Init,
+                LocalState::Uninit => return DurableLocal::Uninit,
+                LocalState::MaybeInit => return DurableLocal::MaybeInit { drop_flag: None },
+                LocalState::PartiallyInit => return DurableLocal::PartiallyInit,
+                LocalState::Emptied => false,
+                LocalState::MaybeEmptied => true,
             };
 
-            let (mut maybe_init, mut maybe_uninit, mut paths) = (false, false, 0);
-            on_all_children_bits(&move_data, path, |child| {
-                maybe_init |= inits.get().contains(child);
-                maybe_uninit |= uninits.get().contains(child);
-                paths += 1;
+            let guard = guards.entry(local).or_insert_with(|| {
+                let guard = Guard {
+                    intact: Local::from_usize(new_locals.next().unwrap()),
+                    stored: Local::from_usize(new_locals.next().unwrap()),
+                    suspended_at: Vec::new(),
+                };
+                drop_flags.extend([guard.intact, guard.stored]);
+                guard
             });
-            match (maybe_init, maybe_uninit, paths) {
-                (false, _, _) => DurableLocal::Uninit,
-                (true, false, _) => DurableLocal::Init,
-                (true, true, 1) => DurableLocal::MaybeInit { drop_flag: None },
-                (true, true, _) => {
-                    let ty = body.local_decls[local].ty;
-                    if let MaybeReachable::Reachable(inits) = inits.get()
-                        && ty.needs_drop(tcx, typing_env)
-                        && !is_needs_drop_and_init(tcx, typing_env, inits, &move_data, ty, path)
-                        && !is_used_after(body, block, local)
-                    {
-                        forgotten.push((local, loc));
-                        DurableLocal::Forgotten
-                    } else {
-                        DurableLocal::PartiallyInit
-                    }
-                }
+            guard.suspended_at.push(body.terminator_loc(block));
+            if intact {
+                DurableLocal::MaybeInit { drop_flag: Some(guard.stored) }
+            } else {
+                DurableLocal::Uninit
             }
         });
         suspension_points.push(DurableSuspensionPoint {
@@ -103,104 +89,476 @@ pub(crate) fn compute_durable_init_state<'tcx>(
         });
     }
 
-    let drop_flags = forget_moved_contents(tcx, body, forgotten);
+    let guards: Vec<_> = guards
+        .into_iter()
+        .map(|(local, guard)| {
+            let partial_moves = analysis.partial_moves.swap_remove(&local).unwrap();
+            (local, guard, partial_moves.moves, partial_moves.inits)
+        })
+        .collect();
+    guard_moved_contents(tcx, body, guards);
     Some(DurableInitState { suspension_points, drop_flags })
+}
+
+/// What is known about a local at a suspension point.
+enum LocalState {
+    Init,
+    Uninit,
+    MaybeInit,
+    /// Parts of it may have been moved, and it matters what is left of it.
+    PartiallyInit,
+    /// Everything has been moved out of it, apart from things that do not matter anymore.
+    Emptied,
+    /// Either `Init` or `Emptied` or `Uninit`.
+    MaybeEmptied,
+}
+
+struct InitAnalysis<'a, 'tcx> {
+    tcx: TyCtxt<'tcx>,
+    body: &'a Body<'tcx>,
+    move_data: &'a MoveData<'tcx>,
+    inits: ResultsCursor<'a, 'tcx, MaybeInitializedPlaces<'a, 'tcx>>,
+    uninits: ResultsCursor<'a, 'tcx, MaybeUninitializedPlaces<'a, 'tcx>>,
+    partial_moves: FxIndexMap<Local, PartialMoves<'a, 'tcx>>,
+}
+
+impl<'a, 'tcx> InitAnalysis<'a, 'tcx> {
+    fn new(tcx: TyCtxt<'tcx>, body: &'a Body<'tcx>, move_data: &'a MoveData<'tcx>) -> Self {
+        let inits = MaybeInitializedPlaces::new(tcx, body, move_data)
+            .exclude_inactive_in_otherwise()
+            .skipping_unreachable_unwind()
+            .iterate_to_fixpoint(tcx, body, Some("durable"))
+            .into_results_cursor(body);
+        let uninits = MaybeUninitializedPlaces::new(tcx, body, move_data)
+            .mark_inactive_variants_as_uninit()
+            .iterate_to_fixpoint(tcx, body, Some("durable"))
+            .into_results_cursor(body);
+        InitAnalysis { tcx, body, move_data, inits, uninits, partial_moves: FxIndexMap::default() }
+    }
+
+    fn seek_before_terminator(&mut self, block: BasicBlock) {
+        let loc = self.body.terminator_loc(block);
+        self.inits.seek_before_primary_effect(loc);
+        self.uninits.seek_before_primary_effect(loc);
+    }
+
+    /// Returns the state before the terminator of `block`, which has to be the current position.
+    fn local_state(&mut self, block: BasicBlock, local: Local) -> LocalState {
+        let InitAnalysis { tcx, body, move_data, .. } = *self;
+        // Only temporaries of `Derefer` have no move path, and they are never stored.
+        let Some(path) = move_data.rev_lookup.find_local(local) else {
+            return LocalState::Uninit;
+        };
+
+        let (mut maybe_init, mut maybe_uninit, mut paths) = (false, false, 0);
+        on_all_children_bits(move_data, path, |child| {
+            maybe_init |= self.inits.get().contains(child);
+            maybe_uninit |= self.uninits.get().contains(child);
+            paths += 1;
+        });
+        match (maybe_init, maybe_uninit, paths) {
+            (false, _, _) => return LocalState::Uninit,
+            (true, false, _) => return LocalState::Init,
+            (true, true, 1) => return LocalState::MaybeInit,
+            (true, true, _) => {}
+        }
+
+        let partial_moves = self
+            .partial_moves
+            .entry(local)
+            .or_insert_with(|| PartialMoves::compute(tcx, body, move_data, local, path));
+        let state = partial_moves.state_before_terminator(block);
+        let Some(mut moved) = state.moved else {
+            return if state.intact { LocalState::Init } else { LocalState::Uninit };
+        };
+        if let MaybeReachable::Reachable(inits) = self.inits.get() {
+            on_all_children_bits(move_data, path, |child| {
+                if !inits.contains(child) {
+                    moved.remove(child);
+                }
+            });
+        }
+        if partial_moves.needs_drop(&moved, body.local_decls[local].ty, path)
+            || is_used_after(body, block, local)
+        {
+            LocalState::PartiallyInit
+        } else if state.intact {
+            LocalState::MaybeEmptied
+        } else {
+            LocalState::Emptied
+        }
+    }
+}
+
+/// What can be in a local of which parts are moved somewhere.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PartialMoveState {
+    /// It may be that nothing has been moved out of the local since it has been initialized.
+    intact: bool,
+
+    /// If anything else is possible, then these are the move paths that may still be initialized in
+    /// that case. This is empty if the local is uninitialized.
+    ///
+    /// Different from the usual analysis, the path of an enum is not included if its contents have
+    /// been moved, as this tells which variant is active. Each variant that has a path of its own is
+    /// represented by that.
+    moved: Option<MixedBitSet<MovePathIndex>>,
+}
+
+impl PartialMoveState {
+    fn join(&mut self, other: &PartialMoveState) -> bool {
+        let old = self.clone();
+        self.intact |= other.intact;
+        match (&mut self.moved, &other.moved) {
+            (Some(this), Some(other)) => {
+                this.union(other);
+            }
+            (this @ None, Some(other)) => *this = Some(other.clone()),
+            (_, None) => {}
+        }
+        *self != old
+    }
+}
+
+/// Tells the case that a local is intact apart from the case that its contents have been moved. The
+/// usual analysis only knows for each part whether it may be initialized.
+struct PartialMoves<'a, 'tcx> {
+    tcx: TyCtxt<'tcx>,
+    body: &'a Body<'tcx>,
+    move_data: &'a MoveData<'tcx>,
+    local: Local,
+    path: MovePathIndex,
+    /// The states at the start of each block.
+    states: IndexVec<BasicBlock, PartialMoveState>,
+    /// The locations before which the local is not intact anymore.
+    moves: FxIndexSet<Location>,
+    /// The locations after which the local is intact.
+    inits: FxIndexSet<Location>,
+}
+
+impl<'a, 'tcx> PartialMoves<'a, 'tcx> {
+    fn compute(
+        tcx: TyCtxt<'tcx>,
+        body: &'a Body<'tcx>,
+        move_data: &'a MoveData<'tcx>,
+        local: Local,
+        path: MovePathIndex,
+    ) -> Self {
+        let mut this = PartialMoves {
+            tcx,
+            body,
+            move_data,
+            local,
+            path,
+            states: IndexVec::from_elem(PartialMoveState::default(), &body.basic_blocks),
+            moves: FxIndexSet::default(),
+            inits: FxIndexSet::default(),
+        };
+
+        let mut uninit = MixedBitSet::new_empty(move_data.move_paths.len());
+        if local.index() <= body.arg_count {
+            // There is no location where this is initialized, so do not claim that it is intact.
+            uninit.insert_all();
+        }
+        this.states[START_BLOCK].moved = Some(uninit);
+
+        let mut worklist = vec![START_BLOCK];
+        while let Some(block) = worklist.pop() {
+            let mut state = this.state_before_terminator(block);
+            let loc = body.terminator_loc(block);
+            this.apply_moves(&mut state, loc);
+
+            let terminator = &body.basic_blocks[block].terminator;
+            let call_return = match terminator.kind {
+                TerminatorKind::Call { destination, target: Some(target), .. }
+                    if destination.as_local() == Some(local) =>
+                {
+                    this.inits.insert(loc);
+                    Some(target)
+                }
+                _ => None,
+            };
+            for successor in terminator.successors() {
+                let mut state = state.clone();
+                if call_return == Some(successor) {
+                    state = PartialMoveState { intact: true, moved: None };
+                } else {
+                    this.apply_other_inits(&mut state, loc);
+                }
+                if this.states[successor].join(&state) {
+                    worklist.push(successor);
+                }
+            }
+        }
+        this
+    }
+
+    fn state_before_terminator(&mut self, block: BasicBlock) -> PartialMoveState {
+        let mut state = self.states[block].clone();
+        let body = self.body;
+        for (statement_index, statement) in body.basic_blocks[block].statements.iter().enumerate() {
+            let loc = Location { block, statement_index };
+            self.apply_moves(&mut state, loc);
+            match &statement.kind {
+                StatementKind::Assign((place, _)) if place.as_local() == Some(self.local) => {
+                    self.inits.insert(loc);
+                    state = PartialMoveState { intact: true, moved: None };
+                }
+                StatementKind::StorageLive(local) | StatementKind::StorageDead(local)
+                    if *local == self.local =>
+                {
+                    self.moves.insert(loc);
+                    let uninit = MixedBitSet::new_empty(self.move_data.move_paths.len());
+                    state = PartialMoveState { intact: false, moved: Some(uninit) };
+                }
+                _ => self.apply_other_inits(&mut state, loc),
+            }
+        }
+        state
+    }
+
+    fn is_part(&self, path: MovePathIndex) -> bool {
+        self.move_data.base_local(path) == self.local
+    }
+
+    fn moved<'s>(&self, state: &'s mut PartialMoveState) -> &'s mut MixedBitSet<MovePathIndex> {
+        let moved = state
+            .moved
+            .get_or_insert_with(|| MixedBitSet::new_empty(self.move_data.move_paths.len()));
+        if std::mem::take(&mut state.intact) {
+            on_all_children_bits(self.move_data, self.path, |child| {
+                moved.insert(child);
+            });
+        }
+        moved
+    }
+
+    fn apply_moves(&mut self, state: &mut PartialMoveState, loc: Location) {
+        let move_data = self.move_data;
+        for move_out in &move_data.move_out_loc_map[loc] {
+            let path = move_out.move_path_index(move_data);
+            if !self.is_part(path) {
+                continue;
+            }
+            self.moves.insert(loc);
+            let moved = self.moved(state);
+
+            // If this is the field of an enum, then the other variants are not active.
+            let mut child = path;
+            while let Some(parent) = move_data.move_paths[child].parent {
+                if let Some(ProjectionElem::Downcast(..)) =
+                    move_data.move_paths[child].place.projection.last()
+                {
+                    moved.remove(parent);
+                    let mut variant = move_data.move_paths[parent].first_child;
+                    while let Some(path) = variant {
+                        if path != child {
+                            on_all_children_bits(move_data, path, |path| {
+                                moved.remove(path);
+                            });
+                        }
+                        variant = move_data.move_paths[path].next_sibling;
+                    }
+                }
+                child = parent;
+            }
+            on_all_children_bits(move_data, path, |path| {
+                moved.remove(path);
+            });
+        }
+
+        // This is not a move, but there is nothing left either.
+        if let Some(Terminator { kind: TerminatorKind::Drop { place, .. }, .. }) =
+            self.body.stmt_at(loc).right()
+            && let LookupResult::Exact(path) = move_data.rev_lookup.find(place.as_ref())
+            && self.is_part(path)
+        {
+            self.moves.insert(loc);
+            let moved = self.moved(state);
+            on_all_children_bits(move_data, path, |path| {
+                moved.remove(path);
+            });
+        }
+    }
+
+    /// Anything but an assignment to the whole local.
+    fn apply_other_inits(&self, state: &mut PartialMoveState, loc: Location) {
+        for &init in &self.move_data.init_loc_map[loc] {
+            let path = self.move_data.inits[init].path;
+            if self.is_part(path)
+                && let Some(moved) = &mut state.moved
+            {
+                on_all_children_bits(self.move_data, path, |path| {
+                    moved.insert(path);
+                });
+            }
+        }
+    }
+
+    /// Whether there may be something in `path` that still has to be dropped, if `moved` are the
+    /// initialized paths of [`PartialMoveState::moved`].
+    fn needs_drop(
+        &self,
+        moved: &MixedBitSet<MovePathIndex>,
+        ty: Ty<'tcx>,
+        path: MovePathIndex,
+    ) -> bool {
+        let tcx = self.tcx;
+        let typing_env = self.body.typing_env(tcx);
+        let child = |path, cond: &dyn Fn(PlaceElem<'tcx>) -> bool| {
+            move_path_children_matching(self.move_data, path, cond)
+        };
+        // A part without a move path is in the same state as what contains it.
+        let part_needs_drop = |parent, part: Option<MovePathIndex>, ty: Ty<'tcx>| match part {
+            Some(part) => self.needs_drop(moved, ty, part),
+            None => moved.contains(parent) && ty.needs_drop(tcx, typing_env),
+        };
+        let field_needs_drop = |parent, (index, ty)| {
+            let field = FieldIdx::from_usize(index);
+            part_needs_drop(parent, child(parent, &|elem| elem.is_field_to(field)), ty)
+        };
+
+        match ty.kind() {
+            ty::Adt(def, args)
+                if !def.is_union() && !def.is_manually_drop() && !def.has_dtor(tcx) =>
+            {
+                def.variants().iter_enumerated().any(|(index, variant)| {
+                    let mut fields = variant
+                        .fields
+                        .iter()
+                        .map(|field| field.ty(tcx, args).skip_norm_wip())
+                        .enumerate();
+                    if !def.is_enum() {
+                        return fields.any(|field| field_needs_drop(path, field));
+                    }
+                    match child(path, &|elem| elem.is_downcast_to(index)) {
+                        Some(variant) => fields.any(|field| field_needs_drop(variant, field)),
+                        None => {
+                            moved.contains(path)
+                                && fields.any(|(_, ty)| ty.needs_drop(tcx, typing_env))
+                        }
+                    }
+                })
+            }
+            ty::Tuple(tys) => tys.iter().enumerate().any(|field| field_needs_drop(path, field)),
+            ty::Array(ty, len)
+                if self.move_data.move_paths[path].first_child.is_some()
+                    && let Some(len) = len.try_to_target_usize(tcx) =>
+            {
+                (0..len).any(|index| {
+                    let elem = child(path, &|elem| {
+                        matches!(
+                            elem,
+                            ProjectionElem::ConstantIndex { offset, from_end: false, .. }
+                                if offset == index
+                        )
+                    });
+                    part_needs_drop(path, elem, ty)
+                })
+            }
+            _ => moved.contains(path) && ty.needs_drop(tcx, typing_env),
+        }
+    }
+}
+
+/// The flags of a local that is handled by [`guard_moved_contents`].
+struct Guard {
+    /// Whether the local has been initialized and nothing has been moved out of it since.
+    intact: Local,
+    /// Whether the local was intact when the coroutine was suspended. Also true if the local has been
+    /// initialized later, or if the coroutine has never been suspended.
+    stored: Local,
+    suspended_at: Vec<Location>,
 }
 
 /// Consider a value of which everything has been moved that needed to be dropped:
 ///
 /// ```ignore (illustrative)
-/// if let Some(x) = option {
-///     foo().await;
+/// if let Some(x) = option && condition {
+///     consume(x);
 /// }
+/// foo().await;
 /// ```
 ///
 /// Borrowck considers `option` to be initialized during the `.await`, except for its contents. When
-/// it goes out of scope, drop elaboration may have to look at its discriminant to find out that there
-/// is nothing to do, for instance because of other paths to the same drop. So it has to be stored,
-/// but there is no value that could be saved.
+/// it goes out of scope, drop elaboration may have to look at its discriminant to find out if there
+/// is something to do. So it has to be stored, but if its contents have been moved then there is no
+/// value that could be saved.
 ///
-/// This gives each of these locals a flag that is set when it is suspended in this state, and makes
-/// its drops conditional on the flag. They would not have had any effect, and now they do not even
-/// look at the local. So it does not matter anymore what it contains.
+/// This gives each of these locals a flag that tells at run time if it is intact when it is
+/// suspended, and makes its drops conditional on the flag. If it was not intact they would not have
+/// had any effect, and now they do not even look at the local. So it does not matter anymore what it
+/// contains.
 ///
-/// `forgotten` consists of such locals together with the locations where they are suspended. Returns
-/// the flags.
-fn forget_moved_contents<'tcx>(
+/// `guards` consists of such locals together with the locations where they are moved and initialized.
+fn guard_moved_contents<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &mut Body<'tcx>,
-    forgotten: Vec<(Local, Location)>,
-) -> Vec<Local> {
-    if forgotten.is_empty() {
-        return Vec::new();
+    guards: Vec<(Local, Guard, FxIndexSet<Location>, FxIndexSet<Location>)>,
+) {
+    if guards.is_empty() {
+        return;
     }
 
     let mut patch = MirPatch::new(body);
-    let mut flags = FxIndexMap::default();
-    let set_flag = |patch: &mut MirPatch<'tcx>, loc, flag: Local, value: bool| {
-        let source_info = patch.source_info_for_location(body, loc);
-        let value = Operand::const_from_scalar(
-            tcx,
-            tcx.types.bool,
-            Scalar::from_bool(value),
-            source_info.span,
-        );
+    let bool_operand = |value| {
+        Operand::const_from_scalar(tcx, tcx.types.bool, Scalar::from_bool(value), body.span)
+    };
+    let set_flag = |patch: &mut MirPatch<'tcx>, loc, flag: Local, value| {
         patch.add_assign(loc, flag.into(), Rvalue::Use(value, WithRetag::No));
     };
 
-    for (local, loc) in forgotten {
-        let flag = *flags.entry(local).or_insert_with(|| {
-            let flag = patch.new_temp(tcx.types.bool, body.local_decls[local].source_info.span);
-            set_flag(&mut patch, Location::START, flag, false);
-            flag
-        });
-        set_flag(&mut patch, loc, flag, true);
+    let mut stored_flags = FxIndexMap::default();
+    for (local, guard, moves, inits) in guards {
+        let span = body.local_decls[local].source_info.span;
+        assert_eq!(patch.new_temp(tcx.types.bool, span), guard.intact);
+        assert_eq!(patch.new_temp(tcx.types.bool, span), guard.stored);
+        stored_flags.insert(local, guard.stored);
+
+        set_flag(&mut patch, Location::START, guard.intact, bool_operand(false));
+        set_flag(&mut patch, Location::START, guard.stored, bool_operand(true));
+        for loc in moves {
+            set_flag(&mut patch, loc, guard.intact, bool_operand(false));
+        }
+        // These come after the moves because the same statement may do both.
+        for loc in inits {
+            let mut init_loc = loc;
+            if let Some(terminator) = body.stmt_at(loc).right() {
+                // Only on the edge for the successful return.
+                let mut kind = terminator.kind.clone();
+                let TerminatorKind::Call { target: Some(target), .. } = &mut kind else {
+                    span_bug!(span, "{local:?} initialized by {kind:?}");
+                };
+                let edge = Terminator {
+                    source_info: terminator.source_info,
+                    kind: TerminatorKind::goto(*target),
+                };
+                let is_cleanup = body.basic_blocks[loc.block].is_cleanup;
+                *target = patch.new_block(BasicBlockData::new(edge, is_cleanup));
+                init_loc = Location { block: *target, statement_index: 0 };
+                patch.patch_terminator(loc.block, kind);
+            }
+            set_flag(&mut patch, init_loc, guard.intact, bool_operand(true));
+            set_flag(&mut patch, init_loc, guard.stored, bool_operand(true));
+        }
+        for loc in guard.suspended_at {
+            set_flag(&mut patch, loc, guard.stored, Operand::Copy(guard.intact.into()));
+        }
     }
 
     for (block, data) in body.basic_blocks.iter_enumerated() {
-        for (statement_index, statement) in data.statements.iter().enumerate() {
-            if let StatementKind::Assign((place, _)) = &statement.kind
-                && let Some(flag) = place.as_local().and_then(|local| flags.get(&local))
-            {
-                set_flag(&mut patch, Location { block, statement_index }, *flag, false);
-            }
-        }
-
-        let terminator = &data.terminator;
-        let new_block = |kind| {
-            let terminator = Terminator { source_info: terminator.source_info, kind };
-            BasicBlockData::new(terminator, data.is_cleanup)
-        };
-        match &terminator.kind {
-            TerminatorKind::Drop { place, target, .. } => {
-                let Some(flag) = place.as_local().and_then(|local| flags.get(&local)) else {
-                    continue;
-                };
-                let drop_block = patch.new_block(new_block(terminator.kind.clone()));
-                let discr = Operand::Copy((*flag).into());
-                let targets = SwitchTargets::static_if(0, drop_block, *target);
-                patch.patch_terminator(block, TerminatorKind::SwitchInt { discr, targets });
-            }
-            TerminatorKind::Call { destination, target: Some(target), .. } => {
-                let Some(flag) = destination.as_local().and_then(|local| flags.get(&local)) else {
-                    continue;
-                };
-                // Only on the edge for the successful return.
-                let edge_block = patch.new_block(new_block(TerminatorKind::goto(*target)));
-                let edge_loc = Location { block: edge_block, statement_index: 0 };
-                set_flag(&mut patch, edge_loc, *flag, false);
-                let mut kind = terminator.kind.clone();
-                if let TerminatorKind::Call { target, .. } = &mut kind {
-                    *target = Some(edge_block);
-                }
-                patch.patch_terminator(block, kind);
-            }
-            _ => {}
+        if let TerminatorKind::Drop { place, target, .. } = &data.terminator.kind
+            && let Some(flag) = place.as_local().and_then(|local| stored_flags.get(&local))
+        {
+            let drop_block =
+                patch.new_block(BasicBlockData::new(data.terminator.clone(), data.is_cleanup));
+            let discr = Operand::Copy((*flag).into());
+            let targets = SwitchTargets::static_if(0, *target, drop_block);
+            patch.patch_terminator(block, TerminatorKind::SwitchInt { discr, targets });
         }
     }
 
     patch.apply(body);
-    flags.into_values().collect()
 }
 
 /// Whether anything but a drop may use `local` after the suspension point in `block`, before it gets
@@ -264,12 +622,68 @@ pub(crate) fn record_drop_flags<'tcx>(
 
     for suspension_point in &mut state.suspension_points {
         for (local, state) in suspension_point.locals.iter_enumerated_mut() {
-            if let DurableLocal::MaybeInit { drop_flag } = state
+            if let DurableLocal::MaybeInit { drop_flag: drop_flag @ None } = state
                 && let Some(path) = move_data.rev_lookup.find_local(local)
             {
                 *drop_flag = drop_flags[path];
             }
         }
+    }
+}
+
+/// Returns the local of each field of `layout`, which is the inverse of `remap`.
+fn saved_locals<'tcx>(
+    remap: &IndexVec<Local, Option<(Ty<'tcx>, VariantIdx, FieldIdx)>>,
+    layout: &CoroutineLayout<'tcx>,
+) -> IndexVec<CoroutineSavedLocal, Option<Local>> {
+    let mut saved_locals = IndexVec::from_elem(None, &layout.field_tys);
+    for (local, &field) in remap.iter_enumerated() {
+        if let Some((_, variant, field)) = field {
+            saved_locals[layout.variant_fields[variant][field]] = Some(local);
+        }
+    }
+    saved_locals
+}
+
+/// Locals can be stored even though they have been moved, for instance if they were borrowed before.
+/// If a local is never initialized while it is stored then there is nothing to save, so its type does
+/// not have to be `Durable`. This excludes it from the witness types.
+///
+/// [`compute_durable_init_state`] will come to the same conclusion later. It is fine for other traits as well, as nothing can access what has been moved in a movable coroutine.
+pub(super) fn ignore_moved_locals<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    remap: &IndexVec<Local, Option<(Ty<'tcx>, VariantIdx, FieldIdx)>>,
+    layout: &mut CoroutineLayout<'tcx>,
+) {
+    let move_data = MoveData::gather_moves(body, tcx, |_| true);
+    let mut analysis = InitAnalysis::new(tcx, body, &move_data);
+
+    let saved_locals = saved_locals(remap, layout);
+    let mut maybe_init = DenseBitSet::new_empty(layout.field_tys.len());
+    let suspending_blocks = body
+        .basic_blocks
+        .iter_enumerated()
+        .filter(|(_, data)| matches!(data.terminator.kind, TerminatorKind::Yield { .. }));
+    for ((block, _), fields) in suspending_blocks
+        .zip_eq(layout.variant_fields.iter().skip(CoroutineArgs::RESERVED_VARIANTS))
+    {
+        analysis.seek_before_terminator(block);
+        for &field in fields {
+            match analysis.local_state(block, saved_locals[field].unwrap()) {
+                LocalState::Uninit | LocalState::Emptied => {}
+                LocalState::Init
+                | LocalState::MaybeInit
+                | LocalState::PartiallyInit
+                | LocalState::MaybeEmptied => {
+                    maybe_init.insert(field);
+                }
+            }
+        }
+    }
+
+    for (field, decl) in layout.field_tys.iter_enumerated_mut() {
+        decl.ignore_for_traits |= !maybe_init.contains(field);
     }
 }
 
@@ -300,13 +714,7 @@ pub(super) fn build_durable_layout<'tcx>(
 
     assert_upvars_unused_while_suspended(tcx, body);
 
-    // Invert `remap` and `variant_fields`.
-    let mut saved_locals = IndexVec::from_elem(None, &layout.field_tys);
-    for (local, &field) in remap.iter_enumerated() {
-        if let Some((_, variant, field)) = field {
-            saved_locals[layout.variant_fields[variant][field]] = Some(local);
-        }
-    }
+    let saved_locals = saved_locals(remap, layout);
 
     // Variants are created in the order of suspending blocks.
     let suspending_blocks: Vec<_> = body
@@ -349,7 +757,7 @@ pub(super) fn build_durable_layout<'tcx>(
                 Some(DurableLocal::Init) => DurableField::Init,
                 // If these have been moved then there still may be a drop for paths where they were
                 // not. Liveness does not know that its drop flag is never set.
-                Some(DurableLocal::Uninit | DurableLocal::Forgotten) => DurableField::Uninit,
+                Some(DurableLocal::Uninit) => DurableField::Uninit,
                 Some(DurableLocal::MaybeInit { drop_flag: Some(flag) }) => {
                     let flag = layout.variant_fields[variant]
                         .iter_enumerated()

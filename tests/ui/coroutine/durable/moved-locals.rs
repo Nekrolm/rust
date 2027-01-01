@@ -153,6 +153,82 @@ async fn destructured(a: String, b: String) -> String {
     a + &b
 }
 
+// Whether `pair` is intact or empty is only known at run time.
+#[durable]
+async fn maybe_destructured(pair: (String, String), c: bool) -> String {
+    let mut log = String::new();
+    if c {
+        let (a, b) = pair;
+        log = a + &b;
+    }
+    yield_now().await;
+    yield_now().await;
+    log
+}
+
+// As above, but there are also paths on which it is moved as a whole.
+#[durable]
+async fn moved_somehow(array: [String; 2], which: u32) -> String {
+    let mut log = String::new();
+    if which == 0 {
+        let [a, b] = array;
+        log = a + &b;
+    } else if which == 1 {
+        log = { array }.concat();
+    }
+    yield_now().await;
+    log
+}
+
+// The other variant has contents as well, but it is not active if these have been moved.
+#[durable]
+async fn maybe_matched(value: Result<String, String>, c: bool) -> String {
+    let mut log = String::new();
+    if c && let Ok(ok) = value {
+        log = ok;
+    }
+    yield_now().await;
+    log
+}
+
+#[durable]
+async fn nested(value: Option<(String, Result<String, Vec<u8>>)>, c: bool) -> String {
+    let mut log = String::new();
+    if c && let Some((a, Ok(b))) = value {
+        yield_now().await;
+        log = a + &b;
+    }
+    yield_now().await;
+    log
+}
+
+// The value is either kept or taken, and sometimes replaced.
+#[durable]
+async fn maybe_matched_in_loop(mut value: Option<String>, count: u32) -> String {
+    let mut log = String::new();
+    let mut i = 0;
+    while i < count {
+        let pair = (i.to_string(), i.to_string());
+        if i % 3 == 0 {
+            let (a, b) = pair;
+            log.push_str(&a);
+            yield_now().await;
+            log.push_str(&b);
+        }
+        yield_now().await;
+        if i % 2 == 0
+            && let Some(taken) = value
+        {
+            log.push_str(&taken);
+            yield_now().await;
+            value = if i % 4 == 0 { Some(log.clone()) } else { None };
+        }
+        yield_now().await;
+        i += 1;
+    }
+    log + value.as_deref().unwrap_or("none")
+}
+
 fn main() {
     let a = || "a".to_owned();
     let b = || "b".to_owned();
@@ -174,4 +250,19 @@ fn main() {
     assert_eq!(check_round_trips(|| fallible(false)), 3);
     assert_eq!(check_round_trips(|| fallible(true)), 2);
     assert_eq!(check_round_trips(|| destructured(a(), b())), 1);
+    for c in [false, true] {
+        assert_eq!(check_round_trips(|| maybe_destructured((a(), b()), c)), 2);
+        for value in [Ok(a()), Err(b())] {
+            assert_eq!(check_round_trips(|| maybe_matched(value.clone(), c)), 1);
+        }
+        for value in [None, Some((a(), Ok(b()))), Some((a(), Err(vec![1])))] {
+            let suspended = if c && matches!(value, Some((_, Ok(_)))) { 2 } else { 1 };
+            assert_eq!(check_round_trips(|| nested(value.clone(), c)), suspended);
+        }
+    }
+    for which in 0..3 {
+        assert_eq!(check_round_trips(|| moved_somehow([a(), b()], which)), 1);
+    }
+    check_round_trips(|| maybe_matched_in_loop(None, 5));
+    check_round_trips(|| maybe_matched_in_loop(Some(a()), 5));
 }

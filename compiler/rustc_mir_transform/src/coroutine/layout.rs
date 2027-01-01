@@ -487,7 +487,10 @@ pub(crate) fn mir_coroutine_witnesses<'tcx>(
     // Extract locals which are live across suspension point into `layout`
     // `remap` gives a mapping from local indices onto coroutine struct indices
     // `storage_liveness` tells us which locals have live storage at suspension points
-    let (_, coroutine_layout, _) = compute_layout(tcx, liveness_info, body);
+    let (remap, mut coroutine_layout, _) = compute_layout(tcx, liveness_info, body);
+    if tcx.coroutine_is_durable(def_id.to_def_id()) {
+        super::durable::ignore_moved_locals(tcx, body, &remap, &mut coroutine_layout);
+    }
 
     check_suspend_tys(tcx, &coroutine_layout, body);
     check_field_tys_sized(tcx, &coroutine_layout, def_id);

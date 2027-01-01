@@ -47,21 +47,23 @@ async fn rest_is_used(pair: (String, u32)) -> u32 {
     pair.1
 }
 
-// It is either intact or empty, but that is not tracked. Moving it as a whole helps.
+// It is intact, or only one of its fields is moved.
 #[durable]
-async fn maybe_destructured(pair: (String, String), c: bool) {
+async fn maybe_one_of_two(pair: (String, String), which: u32) {
     //~^ ERROR cannot hold a partially moved value while it is suspended
-    if c {
+    if which == 0 {
+        drop(pair.0);
+    } else if which == 1 {
         let (_a, _b) = pair;
     }
     yield_now().await;
 }
 
+// Moving out of one field does not tell anything about the variant of the other.
 #[durable]
-async fn maybe_destructured_as_a_whole(pair: (String, String), c: bool) {
-    if c {
-        let (_a, _b) = { pair };
-    }
+async fn other_field(pair: (Option<String>, Option<String>)) {
+    //~^ ERROR cannot hold a partially moved value while it is suspended
+    if let Some(_a) = pair.0 {}
     yield_now().await;
 }
 
