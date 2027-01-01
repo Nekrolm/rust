@@ -24,7 +24,7 @@ use rustc_middle::mir::interpret::{
     interp_ok,
 };
 use rustc_middle::ty::layout::{LayoutCx, TyAndLayout};
-use rustc_middle::ty::{self, Ty};
+use rustc_middle::ty::{self, CoroutineArgsExt, Ty};
 use rustc_span::{Symbol, bug, sym};
 use tracing::trace;
 
@@ -1285,6 +1285,22 @@ impl<'rt, 'tcx, M: Machine<'tcx>> ValueVisitor<'tcx, M> for ValidityVisitor<'rt,
         new_val: &PlaceTy<'tcx, M::Provenance>,
     ) -> InterpResult<'tcx> {
         let elem = self.aggregate_field_path_elem(old_val.layout, field, new_val.layout.ty);
+
+        // The layout of a coroutine declares its saved locals as `MaybeUninit`, because they can be
+        // moved out of or not yet initialized while the coroutine is suspended. The type of the
+        // field does not tell that, so this has to be accounted for here. Upvars are always
+        // initialized. They are fields of the coroutine itself, or of the unresumed state if it is
+        // durable.
+        if let ty::Coroutine(def_id, _) = old_val.layout.ty.kind()
+            && let Variants::Single { index } = old_val.layout.variants
+            && !(index.as_usize() == ty::CoroutineArgs::UNRESUMED
+                && self.ecx.tcx.coroutine_is_durable(def_id))
+        {
+            let ty = Ty::new_maybe_uninit(*self.ecx.tcx, new_val.layout.ty);
+            let new_val = new_val.transmute(self.ecx.layout_of(ty)?, self.ecx)?;
+            return self.with_elem(elem, move |this| this.visit_value(&new_val));
+        }
+
         self.with_elem(elem, move |this| this.visit_value(new_val))
     }
 
