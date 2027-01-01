@@ -269,6 +269,17 @@ language_item_table! {
 
     FnOnceOutput,            sym::fn_once_output,      fn_once_output,             Target::AssocTy(AssocCtxt::Trait),        GenericRequirement::None;
 
+    /// Implemented by the compiler for the futures of `#[durable] async fn`. Everything related to
+    /// it is defined by a library outside of the standard library.
+    Durable,                 sym::durable,             durable_trait,              Target::Trait,          GenericRequirement::Exact(0);
+    DurableSave,             sym::durable_save,        durable_save_fn,            Target::Method(MethodKind::Trait { body: false }), GenericRequirement::None;
+    DurableRestore,          sym::durable_restore,     durable_restore_fn,         Target::Method(MethodKind::Trait { body: false }), GenericRequirement::None;
+    DurableSaveHeader,       sym::durable_save_header, durable_save_header_fn,     Target::Fn,             GenericRequirement::None;
+    DurableSaveFlag,         sym::durable_save_flag,   durable_save_flag_fn,       Target::Fn,             GenericRequirement::None;
+    DurableRestoreHeader,    sym::durable_restore_header, durable_restore_header_fn, Target::Fn,          GenericRequirement::None;
+    DurableRestoreFlag,      sym::durable_restore_flag, durable_restore_flag_fn,   Target::Fn,             GenericRequirement::None;
+    DurableInvalidState,     sym::durable_invalid_state, durable_invalid_state_fn, Target::Fn,             GenericRequirement::None;
+
     Iterator,                sym::iterator,            iterator_trait,             Target::Trait,          GenericRequirement::Exact(0);
     FusedIterator,           sym::fused_iterator,      fused_iterator_trait,       Target::Trait,          GenericRequirement::Exact(0);
     Future,                  sym::future_trait,        future_trait,               Target::Trait,          GenericRequirement::Exact(0);

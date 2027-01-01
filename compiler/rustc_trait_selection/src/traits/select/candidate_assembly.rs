@@ -84,6 +84,9 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
                         &mut candidates,
                     );
                 }
+                Some(LangItem::Durable) => {
+                    self.assemble_candidates_for_durable(obligation, &mut candidates);
+                }
                 Some(LangItem::DiscriminantKind) => {
                     // `DiscriminantKind` is automatically implemented for every type.
                     candidates.vec.push(BuiltinCandidate);
@@ -1251,6 +1254,38 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
             ty::Infer(ty::FreshTy(_) | ty::FreshIntTy(_) | ty::FreshFloatTy(_)) => {
                 bug!("asked to assemble builtin bounds of unexpected type: {:?}", self_ty);
             }
+        }
+    }
+
+    /// Assembles `Durable` candidates: the built-in impl for coroutines of `#[durable] async fn`,
+    /// and impls from libraries for everything else.
+    #[instrument(level = "debug", skip(self, candidates))]
+    fn assemble_candidates_for_durable(
+        &mut self,
+        obligation: &PolyTraitObligation<'tcx>,
+        candidates: &mut SelectionCandidateSet<'tcx>,
+    ) {
+        match self.infcx.shallow_resolve(obligation.self_ty().skip_binder()).kind() {
+            ty::Coroutine(def_id, args) => {
+                if self.should_stall_coroutine(def_id) {
+                    candidates.ambiguous = true;
+                } else if self.tcx().coroutine_is_durable(def_id) {
+                    let resolved_upvars =
+                        self.infcx.shallow_resolve(args.as_coroutine().tupled_upvars_ty());
+                    if resolved_upvars.is_ty_var() {
+                        // Not yet resolved.
+                        candidates.ambiguous = true;
+                    } else {
+                        candidates.vec.push(BuiltinCandidate);
+                    }
+                }
+            }
+
+            ty::CoroutineWitness(..) => candidates.vec.push(BuiltinCandidate),
+
+            // Coroutines never use impls from libraries, not even blanket ones: a library cannot
+            // know how to save a coroutine.
+            _ => self.assemble_candidates_from_impls(obligation, candidates),
         }
     }
 

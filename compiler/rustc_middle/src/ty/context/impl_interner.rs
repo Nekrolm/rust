@@ -881,6 +881,7 @@ bidirectional_lang_item_map! {
     Destruct,
     DiscriminantKind,
     Drop,
+    Durable,
     Eq,
     Field,
     Fn,

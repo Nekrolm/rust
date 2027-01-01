@@ -2190,6 +2190,30 @@ impl<'tcx> SelectionContext<'_, 'tcx> {
         }
     }
 
+    /// The types which have to be `Durable` for a built-in `Durable` impl to apply.
+    ///
+    /// NOTE: Keep this in sync with `instantiate_constituent_tys_for_durable_trait` in the new
+    /// solver.
+    fn durable_conditions(&mut self, self_ty: Ty<'tcx>) -> ty::Binder<'tcx, Vec<Ty<'tcx>>> {
+        match self_ty.kind() {
+            // Upvars are saved one by one, so there is no need for tuples to be `Durable`.
+            ty::Coroutine(def_id, args) => {
+                let mut tys = args.as_coroutine().upvar_tys().to_vec();
+                tys.push(Ty::new_coroutine_witness_for_coroutine(self.tcx(), def_id, args));
+                ty::Binder::dummy(tys)
+            }
+
+            ty::CoroutineWitness(def_id, args) => self
+                .tcx()
+                .coroutine_hidden_types(def_id)
+                .instantiate(self.tcx(), args)
+                .skip_norm_wip()
+                .map_bound(|witness| witness.types.to_vec()),
+
+            _ => bug!("asked to assemble builtin `Durable` of unexpected type: {:?}", self_ty),
+        }
+    }
+
     fn coroutine_is_gen(&mut self, self_ty: Ty<'tcx>) -> bool {
         matches!(self_ty.kind(), ty::Coroutine(did, ..)
             if self.tcx().coroutine_is_gen(did))

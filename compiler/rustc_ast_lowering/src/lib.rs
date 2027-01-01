@@ -2219,12 +2219,43 @@ impl<'hir> LoweringContext<'_, 'hir> {
                         },
                     },
                 );
-                arena_vec![this; bound]
+                if coro.kind == CoroutineKind::Async
+                    && let Some(durable_bound) = this.lower_durable_bound(opaque_ty_span)
+                {
+                    arena_vec![this; bound, durable_bound]
+                } else {
+                    arena_vec![this; bound]
+                }
             },
         );
 
         let opaque_ty = self.ty(opaque_ty_span, opaque_ty_ref);
         hir::FnRetTy::Return(self.arena.alloc(opaque_ty))
+    }
+
+    /// The `Durable` bound of the future that a `#[durable] async fn` returns.
+    ///
+    /// `Durable` is not an auto trait, so it does not leak through the opaque type and callers can
+    /// only rely on it if it is an explicit bound. This makes `#[durable]` a promise which is
+    /// checked where the function is defined.
+    ///
+    /// The crate that defines the lang trait is an ordinary library. There is no bound if it is not
+    /// linked, as nothing could make use of it then.
+    fn lower_durable_bound(&mut self, span: Span) -> Option<hir::GenericBound<'hir>> {
+        let fn_attrs = self.curr_owner.attrs.get(&hir::ItemLocalId::ZERO).copied()?;
+        if !find_attr!(fn_attrs, Durable(..)) || self.tcx.lang_items().durable_trait().is_none() {
+            return None;
+        }
+
+        Some(hir::GenericBound::Trait(hir::PolyTraitRef {
+            bound_generic_params: &[],
+            modifiers: hir::TraitBoundModifiers::NONE,
+            trait_ref: hir::TraitRef {
+                path: self.make_lang_item_path(LangItem::Durable, span, None),
+                hir_ref_id: self.next_id(),
+            },
+            span,
+        }))
     }
 
     /// Transforms `-> T` into `Future<Output = T>`.

@@ -294,6 +294,14 @@ where
         })
     }
 
+    fn consider_builtin_durable_candidate(
+        _ecx: &mut EvalCtxt<'_, D>,
+        _goal: Goal<I, Self>,
+    ) -> Result<Candidate<I>, NoSolutionOrRerunNonErased> {
+        // `Durable` is not a const trait.
+        Err(NoSolution.into())
+    }
+
     fn consider_builtin_fn_ptr_trait_candidate(
         _ecx: &mut EvalCtxt<'_, D>,
         _goal: Goal<I, Self>,

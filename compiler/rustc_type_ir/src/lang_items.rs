@@ -43,6 +43,7 @@ pub enum SolverTraitLangItem {
     Destruct,
     DiscriminantKind,
     Drop,
+    Durable,
     Eq,
     Field,
     Fn,

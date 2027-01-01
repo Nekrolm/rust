@@ -84,6 +84,14 @@ where
             return Err(NoSolution.into());
         }
 
+        // Coroutines never use impls of `Durable` from libraries, not even blanket ones: a library
+        // cannot know how to save a coroutine.
+        if matches!(goal.predicate.self_ty().kind(), ty::Coroutine(..) | ty::CoroutineWitness(..))
+            && cx.is_trait_lang_item(goal.predicate.def_id(), SolverTraitLangItem::Durable)
+        {
+            return Err(NoSolution.into());
+        }
+
         ecx.probe_trait_candidate(CandidateSource::Impl(impl_def_id)).enter(|ecx| {
             let impl_args = ecx.fresh_args_for_item(impl_def_id.into());
             ecx.record_impl_args(impl_args);
@@ -311,6 +319,26 @@ where
             CandidateSource::BuiltinImpl(BuiltinImplSource::Misc),
             goal,
             structural_traits::instantiate_constituent_tys_for_copy_clone_trait,
+        )
+    }
+
+    fn consider_builtin_durable_candidate(
+        ecx: &mut EvalCtxt<'_, D>,
+        goal: Goal<I, Self>,
+    ) -> Result<Candidate<I>, NoSolutionOrRerunNonErased> {
+        if goal.predicate.polarity != ty::ClausePolarity::Positive {
+            return Err(NoSolution.into());
+        }
+
+        // We need to make sure to stall any coroutines we are inferring to avoid query cycles.
+        if let Some(cand) = ecx.try_stall_coroutine(goal.predicate.self_ty()) {
+            return cand;
+        }
+
+        ecx.probe_and_evaluate_goal_for_constituent_tys(
+            CandidateSource::BuiltinImpl(BuiltinImplSource::Misc),
+            goal,
+            structural_traits::instantiate_constituent_tys_for_durable_trait,
         )
     }
 

@@ -275,6 +275,36 @@ where
     }
 }
 
+// NOTE: Keep this in sync with `SelectionContext::durable_conditions` in the old solver.
+#[instrument(level = "trace", skip(ecx), ret)]
+pub(in crate::solve) fn instantiate_constituent_tys_for_durable_trait<D, I>(
+    ecx: &EvalCtxt<'_, D>,
+    ty: I::Ty,
+) -> Result<ty::Binder<I, Vec<I::Ty>>, NoSolution>
+where
+    D: SolverDelegate<Interner = I>,
+    I: Interner,
+{
+    let cx = ecx.cx();
+    match ty.kind() {
+        // Upvars are saved one by one, so there is no need for tuples to be `Durable`.
+        ty::Coroutine(def_id, args) if cx.coroutine_is_durable(def_id) => {
+            let mut tys = args.as_coroutine().upvar_tys().to_vec();
+            tys.push(Ty::new_coroutine_witness_for_coroutine(cx, def_id, args));
+            Ok(ty::Binder::dummy(tys))
+        }
+
+        ty::CoroutineWitness(def_id, args) => Ok(cx
+            .coroutine_hidden_types(def_id)
+            .instantiate(cx, args)
+            .skip_norm_wip()
+            .map_bound(|bound| bound.types.to_vec())),
+
+        // Everything else uses impls from libraries.
+        _ => Err(NoSolution),
+    }
+}
+
 // Returns a binder of the tupled inputs types and output type from a builtin callable type.
 pub(in crate::solve) fn extract_tupled_inputs_and_output_from_callable<I: Interner>(
     cx: I,

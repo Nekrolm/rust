@@ -313,6 +313,15 @@ where
         goal: Goal<I, Self>,
     ) -> Result<Candidate<I>, NoSolutionOrRerunNonErased>;
 
+    /// The coroutine of a `#[durable] async fn` is `Durable` if everything that it stores is.
+    ///
+    /// These components are given by built-in rules from
+    /// [`structural_traits::instantiate_constituent_tys_for_durable_trait`].
+    fn consider_builtin_durable_candidate(
+        ecx: &mut EvalCtxt<'_, D>,
+        goal: Goal<I, Self>,
+    ) -> Result<Candidate<I>, NoSolutionOrRerunNonErased>;
+
     /// A type is a `FnPtr` if it is of `FnPtr` type.
     fn consider_builtin_fn_ptr_trait_candidate(
         ecx: &mut EvalCtxt<'_, D>,
@@ -685,6 +694,9 @@ where
                     | SolverTraitLangItem::Clone
                     | SolverTraitLangItem::TrivialClone,
                 ) => G::consider_builtin_copy_clone_candidate(self, goal),
+                Some(SolverTraitLangItem::Durable) => {
+                    G::consider_builtin_durable_candidate(self, goal)
+                }
                 Some(SolverTraitLangItem::Fn) => {
                     G::consider_builtin_fn_trait_candidates(self, goal, ty::ClosureKind::Fn)
                 }
