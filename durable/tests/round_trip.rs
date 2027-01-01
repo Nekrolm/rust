@@ -1,10 +1,11 @@
 #![feature(durable_coroutines)]
 
 use std::collections::BTreeMap;
-use std::task::Poll;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 
-use durable::{Error, Sleep, block_on, poll_once, restore_like, save, sleep, sleep_until};
+use durable::{Error, Sleep, block_on, poll_once, restore_like, save, sleep_until};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -13,9 +14,27 @@ struct Report {
     last: Option<(u8, String)>,
 }
 
+/// A future that is ready when it is polled for the second time. Tests that count suspension points
+/// cannot use a timer, as that may already have expired.
+#[derive(Serialize, Deserialize)]
+struct Yield(bool);
+
+impl Future for Yield {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.0 {
+            return Poll::Ready(());
+        }
+        self.0 = true;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
 #[durable]
 async fn count(word: String) -> u32 {
-    sleep(Duration::from_millis(1)).await;
+    Yield(false).await;
     word.len() as u32
 }
 
@@ -49,7 +68,6 @@ fn every_suspension_point() {
         }
         // Continue with a restored future each time.
         future = unsafe { restore_like(report, snapshots.last().unwrap()).unwrap() };
-        std::thread::sleep(Duration::from_millis(2));
     };
     assert_eq!(result, expected);
     assert_eq!(snapshots.len(), 1 + words().len());
