@@ -1,0 +1,53 @@
+error: the `durable` attribute cannot be used on structs
+  --> $DIR/attr-targets.rs:42:3
+   |
+LL | #[durable]
+   |   ^^^^^^^
+LL | struct T;
+   |
+   = help: the `durable` attribute can only be applied to functions
+
+error: the `durable` attribute cannot be used on closures
+  --> $DIR/attr-targets.rs:46:15
+   |
+LL |     let _ = #[durable]
+   |               ^^^^^^^
+LL |     async {};
+   |
+   = help: the `durable` attribute can be applied to functions and methods
+
+error: the `durable` attribute cannot be used on closures
+  --> $DIR/attr-targets.rs:48:15
+   |
+LL |     let _ = #[durable]
+   |               ^^^^^^^
+LL |     async || {};
+   |
+   = help: the `durable` attribute can be applied to functions and methods
+
+error: `#[durable]` can only be applied to `async fn`
+  --> $DIR/attr-targets.rs:33:1
+   |
+LL | #[durable]
+   | ^^^^^^^^^^
+LL | fn not_async() {}
+   | ----------------- not an `async fn`
+
+error: `#[durable]` can only be applied to `async fn`
+  --> $DIR/attr-targets.rs:36:1
+   |
+LL | #[durable]
+   | ^^^^^^^^^^
+LL | gen fn generator() -> u8 {}
+   | --------------------------- not an `async fn`
+
+error: `#[durable]` can only be applied to `async fn`
+  --> $DIR/attr-targets.rs:39:1
+   |
+LL | #[durable]
+   | ^^^^^^^^^^
+LL | async gen fn async_generator() -> u8 {}
+   | --------------------------------------- not an `async fn`
+
+error: aborting due to 6 previous errors
+

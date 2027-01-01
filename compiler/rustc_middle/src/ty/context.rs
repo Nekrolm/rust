@@ -1275,7 +1275,24 @@ impl<'tcx> TyCtxt<'tcx> {
     /// Returns the movability of the coroutine of `def_id`, or panics
     /// if given a `def_id` that is not a coroutine.
     pub fn coroutine_movability(self, def_id: DefId) -> hir::Movability {
+        if self.coroutine_is_durable(def_id) {
+            return hir::Movability::Movable;
+        }
         self.coroutine_kind(def_id).expect("expected a coroutine").movability()
+    }
+
+    /// Returns `true` if `def_id` is the coroutine of a `#[durable] async fn`.
+    ///
+    /// Such a coroutine is movable, unlike all other coroutines of async constructs. It implements
+    /// the `Durable` lang trait if everything that it stores does.
+    pub fn coroutine_is_durable(self, def_id: DefId) -> bool {
+        matches!(
+            self.coroutine_kind(def_id),
+            Some(hir::CoroutineKind::Desugared(
+                hir::CoroutineDesugaring::Async,
+                hir::CoroutineSource::Fn
+            ))
+        ) && find_attr!(self, self.parent(def_id), Durable(..))
     }
 
     /// Returns `true` if the node pointed to by `def_id` is a coroutine for an async construct.

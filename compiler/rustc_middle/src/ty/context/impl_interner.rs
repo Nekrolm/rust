@@ -387,6 +387,10 @@ impl<'tcx> Interner for TyCtxt<'tcx> {
         self.coroutine_movability(def_id)
     }
 
+    fn coroutine_is_durable(self, def_id: DefId) -> bool {
+        self.coroutine_is_durable(def_id)
+    }
+
     fn coroutine_for_closure(self, def_id: DefId) -> DefId {
         self.coroutine_for_closure(def_id)
     }

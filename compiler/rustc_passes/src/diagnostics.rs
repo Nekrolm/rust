@@ -86,6 +86,15 @@ pub(crate) struct BothOptimizeNoneAndInline {
 }
 
 #[derive(Diagnostic)]
+#[diag("`#[durable]` can only be applied to `async fn`")]
+pub(crate) struct DurableNotAsync {
+    #[primary_span]
+    pub attr_span: Span,
+    #[label("not an `async fn`")]
+    pub span: Span,
+}
+
+#[derive(Diagnostic)]
 #[diag("conflicting representation hints", code = E0566)]
 pub(crate) struct ReprConflicting {
     #[primary_span]

@@ -1140,7 +1140,8 @@ impl<'tcx> crate::MirPass<'tcx> for StateTransform {
         }
 
         let always_live_locals = always_storage_live_locals(body);
-        let movable = coroutine_kind.movability() == hir::Movability::Movable;
+        // Not `coroutine_kind.movability()`, that does not know about `#[durable]`.
+        let movable = tcx.coroutine_movability(body.source.def_id()) == hir::Movability::Movable;
         let liveness_info =
             locals_live_across_suspend_points(tcx, body, &always_live_locals, movable);
 

@@ -817,7 +817,12 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
                     candidates.ambiguous = true;
                 }
                 ty::Coroutine(coroutine_def_id, _) => {
-                    if self.tcx().is_lang_item(def_id, LangItem::Unpin) {
+                    if self.tcx().is_lang_item(def_id, LangItem::Unpin)
+                        // `.await` pins the awaited future inside of the coroutine, so a durable
+                        // coroutine can only be `Unpin` if everything that it stores is. It thus
+                        // gets the normal auto-impl candidate.
+                        && !self.tcx().coroutine_is_durable(coroutine_def_id)
+                    {
                         match self.tcx().coroutine_movability(coroutine_def_id) {
                             hir::Movability::Static => {
                                 // Immovable coroutines are never `Unpin`, so

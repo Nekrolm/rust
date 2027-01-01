@@ -900,6 +900,11 @@ pub enum AttributeKind {
         comment: Symbol,
     },
 
+    /// Represents `#[durable]`.
+    ///
+    /// Makes the coroutine of an `async fn` movable, and its future saveable between polls.
+    Durable(Span),
+
     /// Implementation detail of `#[eii]`
     EiiDeclaration(EiiDecl),
 

@@ -1483,11 +1483,13 @@ where
 
             // Coroutines have one special built-in candidate, `Unpin`, which
             // takes precedence over the structural auto trait candidate being
-            // assembled.
+            // assembled. Durable coroutines are an exception: `.await` pins the awaited future
+            // inside of the coroutine, so they are only `Unpin` if everything they store is.
             ty::Coroutine(def_id, _)
                 if self
                     .cx()
-                    .is_trait_lang_item(goal.predicate.def_id(), SolverTraitLangItem::Unpin) =>
+                    .is_trait_lang_item(goal.predicate.def_id(), SolverTraitLangItem::Unpin)
+                    && !self.cx().coroutine_is_durable(def_id) =>
             {
                 match self.cx().coroutine_movability(def_id) {
                     Movability::Static => Some(Err(NoSolution.into())),

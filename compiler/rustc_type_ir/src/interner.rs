@@ -401,6 +401,11 @@ pub trait Interner:
 
     fn coroutine_movability(self, def_id: Self::CoroutineId) -> Movability;
 
+    /// Whether this is the coroutine of a `#[durable] async fn`.
+    fn coroutine_is_durable(self, _def_id: Self::CoroutineId) -> bool {
+        false
+    }
+
     fn coroutine_for_closure(self, def_id: Self::CoroutineClosureId) -> Self::CoroutineId;
 
     fn generics_require_sized_self(self, def_id: Self::DefId) -> bool;

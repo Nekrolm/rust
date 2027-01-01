@@ -511,6 +511,10 @@ declare_features! (
     (unstable, doc_cfg, "1.21.0", Some(43781)),
     /// Allows `#[doc(masked)]`.
     (unstable, doc_masked, "1.21.0", Some(44027)),
+    // no-tracking-issue-start
+    /// Allows `#[durable] async fn`, whose futures can be saved and restored between polls.
+    (unstable, durable_coroutines, "CURRENT_RUSTC_VERSION", None),
+    // no-tracking-issue-end
     /// Allows features to allow target_feature to better interact with traits.
     (incomplete, effective_target_features, "1.91.0", Some(143352)),
     /// Allows the .use postfix syntax `x.use` and use closures `use |x| { ... }`

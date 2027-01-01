@@ -40,3 +40,20 @@ impl NoArgsAttributeParser for UncheckedTypeAliasParser {
     const STABILITY: AttributeStability = unstable!(marked_unchecked_type_aliases);
     const CREATE: fn(Span) -> AttributeKind = |_| AttributeKind::UncheckedTypeAlias;
 }
+
+/// `#[durable]` is not checked against `async` here, because targets do not carry that information.
+/// `rustc_passes::check_attr` rejects it on functions that are not `async`.
+pub(crate) struct DurableParser;
+
+impl NoArgsAttributeParser for DurableParser {
+    const PATH: &[Symbol] = &[sym::durable];
+    const ALLOWED_TARGETS: AllowedTargets<'_> = AllowedTargets::AllowList(&[
+        Allow(Target::Fn),
+        Allow(Target::Method(MethodKind::Inherent)),
+        Allow(Target::Method(MethodKind::Trait { body: false })),
+        Allow(Target::Method(MethodKind::Trait { body: true })),
+        Allow(Target::Method(MethodKind::TraitImpl)),
+    ]);
+    const STABILITY: AttributeStability = unstable!(durable_coroutines);
+    const CREATE: fn(Span) -> AttributeKind = AttributeKind::Durable;
+}

@@ -40,6 +40,8 @@ impl AttributeKind {
             DoNotRecommend => Yes,
             Doc(_) => Yes,
             DocComment { .. } => Yes,
+            // Movability of the coroutine has to be known in downstream crates.
+            Durable(..) => Yes,
             EiiDeclaration(_) => Yes,
             EiiImpl(..) => No,
             ExportName { .. } => Yes,
@@ -252,6 +254,7 @@ impl AttributeKind {
             DoNotRecommend => false,
             Doc(_) => false,
             DocComment { .. } => false,
+            Durable(..) => false,
             EiiDeclaration(_) => false,
             EiiImpl(..) => true,
             ExportName { .. } => true,

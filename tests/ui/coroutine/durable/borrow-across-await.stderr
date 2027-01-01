@@ -1,0 +1,57 @@
+error[E0626]: borrow may still be in use when `async` fn body yields
+  --> $DIR/borrow-across-await.rs:12:18
+   |
+LL |   async fn named() {
+   |  __________________-
+LL | |     let value = String::new();
+LL | |     let borrow = &value;
+   | |                  ^^^^^^
+LL | |     other().await;
+   | |             ----- possible yield occurs here
+LL | |     drop(borrow);
+LL | | }
+   | |_- within this `async` fn body
+
+error[E0626]: borrow may still be in use when `async` fn body yields
+  --> $DIR/borrow-across-await.rs:22:23
+   |
+LL |   async fn temporary(mut value: Vec<u8>) {
+   |  ________________________________________-
+LL | |     async fn first<T>(x: T) -> T {
+LL | |         x
+LL | |     }
+LL | |     std::mem::replace(&mut value, first(Vec::new()).await);
+   | |                       ^^^^^^^^^^                    ----- possible yield occurs here
+LL | |
+LL | | }
+   | |_- within this `async` fn body
+
+error[E0626]: borrow may still be in use when `async` fn body yields
+  --> $DIR/borrow-across-await.rs:29:12
+   |
+LL |   async fn argument(value: String) {
+   |  __________________________________-
+LL | |     async fn by_ref(_: &str) {}
+LL | |     by_ref(&value).await;
+   | |            ^^^^^^  ----- possible yield occurs here
+LL | | }
+   | |_- within this `async` fn body
+
+error[E0626]: borrow may still be in use when `async` fn body yields
+  --> $DIR/borrow-across-await.rs:38:5
+   |
+LL |   async fn receiver(mut value: String) {
+   |  ______________________________________-
+LL | |     async fn suffix() -> String {
+LL | |         String::new()
+LL | |     }
+LL | |     value.push_str(&suffix().await);
+   | |     ^^^^^                    ----- possible yield occurs here
+...  |
+LL | |     value.push_str(&suffix);
+LL | | }
+   | |_- within this `async` fn body
+
+error: aborting due to 4 previous errors
+
+For more information about this error, try `rustc --explain E0626`.

@@ -911,6 +911,8 @@ symbols! {
         dropck_parametricity,
         dummy: "<!dummy!>", // use this instead of `sym::empty` for symbols that won't be used
         dummy_cgu_name,
+        durable,
+        durable_coroutines,
         dylib,
         dyn_compatible_for_dispatch,
         dyn_metadata,

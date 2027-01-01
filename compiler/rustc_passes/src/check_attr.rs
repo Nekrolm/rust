@@ -182,6 +182,9 @@ impl<'tcx> CheckAttrVisitor<'tcx> {
                 self.check_proc_macro(hir_id, target, ProcMacroKind::Derive)
             }
             AttributeKind::MayDangle(attr_span) => self.check_may_dangle(hir_id, *attr_span),
+            AttributeKind::Durable(attr_span) => {
+                self.check_durable(*attr_span, span, hir_id, target)
+            }
             AttributeKind::Doc(attr) => self.check_doc_attrs(attr, hir_id, target),
             AttributeKind::EiiImpl(eii_impl) => self.check_eii_impl(eii_impl),
             AttributeKind::RustcMustImplementOneOf { attr_span, fn_names } => {
@@ -759,6 +762,16 @@ impl<'tcx> CheckAttrVisitor<'tcx> {
 
         if let Some(span) = search_unbox {
             self.check_doc_search_unbox(*span, hir_id);
+        }
+    }
+
+    /// Checks that `#[durable]` is applied to an `async fn`.
+    fn check_durable(&self, attr_span: Span, span: Span, hir_id: HirId, target: Target) {
+        // The attribute parser has already complained about everything that is not a function.
+        if matches!(target, Target::Fn | Target::Method(_))
+            && !self.tcx.asyncness(hir_id.owner).is_async()
+        {
+            self.dcx().emit_err(diagnostics::DurableNotAsync { attr_span, span });
         }
     }
 

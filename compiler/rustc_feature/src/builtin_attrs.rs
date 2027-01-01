@@ -109,6 +109,7 @@ pub static BUILTIN_ATTRIBUTES: &[Symbol] = &[
     sym::deny,
     sym::deprecated,
     sym::doc,
+    sym::durable,
     sym::expect,
     sym::export_name,
     sym::export_stable,
