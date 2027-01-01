@@ -1,0 +1,17 @@
+# The library side of the experimental `durable_coroutines` feature, see `../DURABLE_NOTES.md`.
+# It needs the compiler from this repository: `cargo +stage1 test`.
+
+[package]
+name = "durable"
+version = "0.1.0"
+edition = "2024"
+description = "Save and restore the state of `#[durable] async fn`"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+serde = { version = "1", features = ["derive"] }
+
+# Not a part of the workspaces of the compiler.
+[workspace]

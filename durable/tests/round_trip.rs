@@ -1,0 +1,100 @@
+#![feature(durable_coroutines)]
+
+use std::collections::BTreeMap;
+use std::task::Poll;
+use std::time::{Duration, SystemTime};
+
+use durable::{Error, Sleep, block_on, poll_once, restore_like, save, sleep, sleep_until};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Report {
+    counts: BTreeMap<String, u32>,
+    last: Option<(u8, String)>,
+}
+
+#[durable]
+async fn count(word: String) -> u32 {
+    sleep(Duration::from_millis(1)).await;
+    word.len() as u32
+}
+
+#[durable]
+async fn report(words: Vec<String>) -> Report {
+    let mut report = Report { counts: BTreeMap::new(), last: None };
+    let mut words = words;
+    while let Some(word) = words.pop() {
+        let n = count(word.clone()).await;
+        report.last = Some((n as u8, word.clone()));
+        *report.counts.entry(word).or_default() += n;
+    }
+    report
+}
+
+fn words() -> Vec<String> {
+    ["a", "bc", "a", "def"].map(str::to_owned).to_vec()
+}
+
+#[test]
+fn every_suspension_point() {
+    let expected = block_on(report(words()));
+    assert_eq!(expected.counts["a"], 2);
+
+    let mut future = report(words());
+    let mut snapshots = vec![save(&future).unwrap()];
+    let result = loop {
+        match poll_once(&mut future) {
+            Poll::Ready(result) => break result,
+            Poll::Pending => snapshots.push(save(&future).unwrap()),
+        }
+        // Continue with a restored future each time.
+        future = unsafe { restore_like(report, snapshots.last().unwrap()).unwrap() };
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert_eq!(result, expected);
+    assert_eq!(snapshots.len(), 1 + words().len());
+
+    for snapshot in snapshots {
+        assert_eq!(block_on(unsafe { restore_like(report, &snapshot).unwrap() }), expected);
+    }
+}
+
+#[durable]
+async fn wait(timer: Sleep) -> SystemTime {
+    let deadline = timer.deadline();
+    timer.await;
+    deadline
+}
+
+#[test]
+fn timer_keeps_its_deadline() {
+    let deadline = SystemTime::now() + Duration::from_millis(200);
+    let mut future = wait(sleep_until(deadline));
+    assert!(poll_once(&mut future).is_pending());
+    let snapshot = save(&future).unwrap();
+    drop(future);
+
+    // The restored timer has to be registered again, or this would hang.
+    let future = unsafe { restore_like(wait, &snapshot).unwrap() };
+    assert_eq!(block_on(future), deadline);
+    assert!(SystemTime::now() >= deadline);
+
+    // Nothing to wait for anymore.
+    let mut future = unsafe { restore_like(wait, &snapshot).unwrap() };
+    assert_eq!(poll_once(&mut future), Poll::Ready(deadline));
+}
+
+#[test]
+fn rejected_snapshots() {
+    let snapshot = save(&count("a".to_owned())).unwrap();
+    let restore = |snapshot: &[u8]| unsafe { restore_like(count, snapshot) }.err();
+
+    assert!(restore(&snapshot).is_none());
+    assert!(matches!(unsafe { restore_like(report, &snapshot) }.err(), Some(Error::HashMismatch)));
+    for len in 0..snapshot.len() {
+        assert!(matches!(restore(&snapshot[..len]), Some(Error::UnexpectedEnd)));
+    }
+    let mut long = snapshot.clone();
+    long.push(0);
+    assert!(matches!(restore(&long), Some(Error::TrailingBytes(1))));
+}
