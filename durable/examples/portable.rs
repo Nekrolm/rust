@@ -1,6 +1,7 @@
 //! Takes snapshots on one platform and restores them on another one, see `portable.sh`.
 //!
 //! - `portable save <polls>` prints a snapshot after the given number of polls in hexadecimal.
+//!   With 10 added to it this is a future that holds references.
 //! - `portable finish <snapshot>` runs it to completion and prints the result.
 //!
 //! For WebAssembly there is no `main`, but the same as functions.
@@ -72,10 +73,55 @@ async fn order(customer: String, names: Vec<String>, limit: usize, note: Option<
     format!("{customer} paid {total} for {} items, {weight} kg [{log}]", items.len())
 }
 
+struct Shop {
+    factor: u64,
+}
+
+impl Shop {
+    #[durable(pinned)]
+    async fn add(&self, items: &mut Vec<Item>, name: &String) -> u64 {
+        let item = price(name.clone()).await;
+        items.push(Item { price: item.price * self.factor, ..item });
+        let item = &items[items.len() - 1];
+        item.price
+    }
+
+    /// The same as `order`, but with references that are alive while it is suspended.
+    #[durable(pinned)]
+    async fn order(&self, customer: String, names: Vec<String>, note: Option<String>) -> String {
+        let mut items: Vec<Item> = Vec::new();
+        let list = &mut items;
+        let mut totals = Vec::new();
+        let mut i = 0;
+        while i < names.len() {
+            let name = names[i].clone();
+            totals.push(self.add(list, &name).await);
+            i += 1;
+        }
+        let total: u64 = totals.iter().sum();
+        let Some(log) = &note else { return String::new() };
+        let count = &list.len();
+        pause().await;
+        let weight: f64 = list.iter().map(|item| item.weight).sum();
+        let customer = &customer;
+        pause().await;
+        format!("{customer} paid {total} for {count} items, {weight} kg [{log}]")
+    }
+}
+
+const SHOP: Shop = Shop { factor: 1 };
 const POLLS: u32 = 5;
+const PINNED: u32 = 10;
 
 fn save(polls: u32) -> Result<Vec<u8>, Error> {
     let names = vec!["tea".to_owned(), "coffee".to_owned()];
+    if polls >= PINNED {
+        let mut future = Box::pin(SHOP.order("Ann".to_owned(), names, Some("gift".to_owned())));
+        for poll in PINNED + 1..=polls {
+            assert_eq!(durable::poll_once(&mut future).is_ready(), poll == PINNED + POLLS);
+        }
+        return durable::save_pinned(future.as_mut());
+    }
     let mut future = order("Ann".to_owned(), names, 5, Some("gift".to_owned()));
     for poll in 1..=polls {
         assert_eq!(durable::poll_once(&mut future).is_ready(), poll == POLLS);
@@ -84,10 +130,19 @@ fn save(polls: u32) -> Result<Vec<u8>, Error> {
 }
 
 fn finish(snapshot: &[u8]) -> Result<String, Error> {
-    let mut future = unsafe { durable::restore_like(order, snapshot)? };
+    match unsafe { durable::restore_like(order, snapshot) } {
+        Err(Error::FunctionMismatch { .. }) => {
+            let new = SHOP.order(String::new(), Vec::new(), None);
+            Ok(run(unsafe { durable::restore_pinned(new, snapshot)? }))
+        }
+        future => Ok(run(future?)),
+    }
+}
+
+fn run<F: Future + Unpin>(mut future: F) -> F::Output {
     loop {
         if let Poll::Ready(result) = durable::poll_once(&mut future) {
-            return Ok(result);
+            return result;
         }
     }
 }

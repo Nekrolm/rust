@@ -13,6 +13,8 @@
 //! ```
 //!
 //! A variable that only some paths through the function have moved is `undefined` if it was moved.
+//! A reference is not saved, but the map contains a description of where it pointed to. That is a text
+//! with a tag, for instance `"item": 1919247987("order.items")`.
 //! Serializable values are written by serde, with the names of their fields. The future of another
 //! durable function has the same form as the outer one.
 
@@ -35,6 +37,8 @@ const INDEFINITE_MAP: u8 = MAP << 5 | 31;
 const BREAK: u8 = 0xff;
 /// Takes the place of a value that has been moved. Serde never writes this.
 const UNDEFINED: u8 = 0xf7;
+/// The tag for references: `refs` in ASCII. This is not a registered tag.
+const REFERENCE: u64 = 0x7265_6673;
 
 /// Where the state of a future is written to.
 pub struct Writer {
@@ -114,6 +118,16 @@ struct Frame<'a> {
     current: Option<&'a str>,
     /// What comes after this.
     rest: &'a [u8],
+}
+
+/// Returns where a reference pointed to, if `value` is one.
+fn read_reference(value: &[u8]) -> Result<Option<&str>, Error> {
+    let mut reader = Reader { rest: value, frames: Vec::new(), allow_changes: false };
+    if reader.read_any_head()? == (TAG, Some(REFERENCE)) {
+        reader.read_text().map(Some)
+    } else {
+        Ok(None)
+    }
 }
 
 impl Frame<'_> {
@@ -274,6 +288,14 @@ fn save_moved(out: &mut Writer, name: &'static str) -> Result<(), Error> {
     Ok(())
 }
 
+#[lang = "durable_save_reference"]
+fn save_reference(out: &mut Writer, name: &'static str, target: &'static str) -> Result<(), Error> {
+    out.write_text(name);
+    out.write_head(TAG, REFERENCE);
+    out.write_text(target);
+    Ok(())
+}
+
 #[lang = "durable_save_end"]
 fn save_end(out: &mut Writer) -> Result<(), Error> {
     out.bytes.push(BREAK);
@@ -350,6 +372,9 @@ fn restore_optional_field(src: &mut Reader<'_>, name: &'static str) -> Result<bo
     if value == [UNDEFINED] {
         return Ok(false);
     }
+    if read_reference(value)?.is_some() {
+        return Err(frame.missing_value(name));
+    }
     frame.current = Some(name);
     src.rest = value;
     Ok(true)
@@ -361,6 +386,42 @@ fn restore_field(src: &mut Reader<'_>, name: &'static str) -> Result<(), Error> 
         return Ok(());
     }
     Err(src.frame().missing_value(name))
+}
+
+/// The reference itself is restored later. This makes sure that it still refers to the same place.
+#[lang = "durable_restore_reference"]
+fn restore_reference(
+    src: &mut Reader<'_>,
+    name: &'static str,
+    target: &'static str,
+) -> Result<(), Error> {
+    src.expect_end()?;
+    let frame = src.frame();
+    if frame.is_changed && is_ambiguous(name) {
+        return Err(Error::AmbiguousName {
+            function: frame.function.to_owned(),
+            name: name.to_owned(),
+        });
+    }
+    // The variable may be a new one.
+    let Some((_, value)) = frame.values.iter().find(|(other, _)| *other == name) else {
+        return Ok(());
+    };
+    let found = read_reference(value)?;
+    if found == Some(target) {
+        return Ok(());
+    }
+    Err(Error::ReferenceChanged {
+        function: frame.function.to_owned(),
+        name: name.to_owned(),
+        expected: target.to_owned(),
+        found: found.map(str::to_owned),
+    })
+}
+
+#[lang = "durable_reference_changed"]
+fn reference_changed(target: &'static str) -> Error {
+    Error::VariantChanged { target: target.to_owned() }
 }
 
 #[lang = "durable_restore_end"]
