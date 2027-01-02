@@ -274,11 +274,17 @@ language_item_table! {
     Durable,                 sym::durable,             durable_trait,              Target::Trait,          GenericRequirement::Exact(0);
     DurableSave,             sym::durable_save,        durable_save_fn,            Target::Method(MethodKind::Trait { body: false }), GenericRequirement::None;
     DurableRestore,          sym::durable_restore,     durable_restore_fn,         Target::Method(MethodKind::Trait { body: false }), GenericRequirement::None;
-    DurableSaveHeader,       sym::durable_save_header, durable_save_header_fn,     Target::Fn,             GenericRequirement::None;
-    DurableSaveFlag,         sym::durable_save_flag,   durable_save_flag_fn,       Target::Fn,             GenericRequirement::None;
-    DurableRestoreHeader,    sym::durable_restore_header, durable_restore_header_fn, Target::Fn,          GenericRequirement::None;
-    DurableRestoreFlag,      sym::durable_restore_flag, durable_restore_flag_fn,   Target::Fn,             GenericRequirement::None;
-    DurableInvalidState,     sym::durable_invalid_state, durable_invalid_state_fn, Target::Fn,             GenericRequirement::None;
+    DurableSaveHeader,            sym::durable_save_header,            durable_save_header_fn,             Target::Fn,             GenericRequirement::None;
+    DurableSaveField,             sym::durable_save_field,             durable_save_field_fn,              Target::Fn,             GenericRequirement::None;
+    DurableSaveMoved,             sym::durable_save_moved,             durable_save_moved_fn,              Target::Fn,             GenericRequirement::None;
+    DurableSaveEnd,               sym::durable_save_end,               durable_save_end_fn,                Target::Fn,             GenericRequirement::None;
+    DurablePanicked,              sym::durable_panicked,               durable_panicked_fn,                Target::Fn,             GenericRequirement::None;
+    DurableRestoreHeader,         sym::durable_restore_header,         durable_restore_header_fn,          Target::Fn,             GenericRequirement::None;
+    DurableRestoreState,          sym::durable_restore_state,          durable_restore_state_fn,           Target::Fn,             GenericRequirement::None;
+    DurableRestoreField,          sym::durable_restore_field,          durable_restore_field_fn,           Target::Fn,             GenericRequirement::None;
+    DurableRestoreOptionalField,  sym::durable_restore_optional_field, durable_restore_optional_field_fn,  Target::Fn,             GenericRequirement::None;
+    DurableRestoreEnd,            sym::durable_restore_end,            durable_restore_end_fn,             Target::Fn,             GenericRequirement::None;
+    DurableUnknownState,          sym::durable_unknown_state,          durable_unknown_state_fn,           Target::Fn,             GenericRequirement::None;
 
     Iterator,                sym::iterator,            iterator_trait,             Target::Trait,          GenericRequirement::Exact(0);
     FusedIterator,           sym::fused_iterator,      fused_iterator_trait,       Target::Trait,          GenericRequirement::Exact(0);

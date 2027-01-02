@@ -1,25 +1,33 @@
 //! Shims that implement the `Durable` lang trait for coroutines of `#[durable] async fn`.
 //!
-//! A saved coroutine consists of:
+//! What a saved coroutine looks like is up to the library. The shims call its functions with:
 //!
-//! - A header with a hash of the coroutine, and the number of the variant that it is in.
-//! - If it is unresumed, its upvars.
-//! - If it is suspended, the drop flags and then the values of all locals that are stored in this
-//!   variant. Locals that have been moved out of are left out.
+//! - A header with the name of the function, a hash of its source, and the name of the state.
+//! - For each value that is stored in this state its name, followed by the value itself. These are
+//!   the upvars of an unresumed coroutine, and locals of a suspended one. Locals that may have been
+//!   moved are marked as such if they were.
+//! - The end.
+//!
+//! Nothing in there depends on MIR or on the layout of the coroutine, so a program can restore what
+//! another build of it has saved. Values are looked up by name.
 //!
 //! Compared to the `Clone` shim of coroutines, the calls of these shims return a `Result` rather than
 //! the value itself. So besides unwinding there is a second way for them to fail.
 
+use itertools::Itertools;
 use rustc_abi::{FieldIdx, VariantIdx};
+use rustc_attr_ir::find_attr;
 use rustc_attr_ir::lang_items::LangItem;
-use rustc_data_structures::stable_hash::{StableHash, StableHasher};
 use rustc_data_structures::thin_vec::ThinVec;
-use rustc_hashes::Hash128;
 use rustc_hir::def_id::DefId;
 use rustc_index::{Idx, IndexVec};
+use rustc_middle::mir::interpret::CTFE_ALLOC_SALT;
 use rustc_middle::mir::*;
+use rustc_middle::ty::print::{
+    with_no_trimmed_paths, with_no_visible_paths, with_resolve_crate_name,
+};
 use rustc_middle::ty::{self, CoroutineArgs, CoroutineArgsExt, Ty, TyCtxt};
-use rustc_span::{DUMMY_SP, Span, Spanned, bug, span_bug};
+use rustc_span::{DUMMY_SP, Span, Spanned, Symbol, bug, span_bug};
 use tracing::instrument;
 
 use super::{local_decls_for_sig, new_body};
@@ -47,6 +55,7 @@ pub(super) fn build_durable_shim<'tcx>(
 struct Field<'tcx> {
     place: Place<'tcx>,
     ty: Ty<'tcx>,
+    name: Symbol,
     /// The drop flag that tells if there is a value in `place`.
     drop_flag: Option<Place<'tcx>>,
 }
@@ -54,8 +63,12 @@ struct Field<'tcx> {
 /// A variant of the coroutine that can be saved.
 struct Variant<'tcx> {
     index: VariantIdx,
-    drop_flags: Vec<Place<'tcx>>,
+    name: Symbol,
+    /// Drop flags with a known value.
+    known_flags: Vec<(Place<'tcx>, bool)>,
     fields: Vec<Field<'tcx>>,
+    /// Other drop flags, with the index of the field whose presence they follow.
+    dependent_flags: Vec<(Place<'tcx>, usize)>,
 }
 
 struct DurableShimBuilder<'tcx> {
@@ -113,27 +126,37 @@ impl<'tcx> DurableShimBuilder<'tcx> {
         self.assign(entry, discr, Rvalue::Discriminant(coroutine));
 
         let result = Place::return_place();
-        let hash = self.hash();
         let mut targets = Vec::new();
         for variant in self.variants() {
             let mut block = self.block(false);
             targets.push((variant.index.as_u32() as u128, block));
 
-            let state = self.u32_const(variant.index.as_u32());
             let func = self.lang_fn(LangItem::DurableSaveHeader);
-            let args = vec![self.reborrow_stream(block), hash.clone(), state];
+            let args = vec![
+                self.reborrow_stream(block),
+                self.function_name(),
+                self.source_hash(),
+                self.str_const(variant.name.as_str()),
+            ];
             block = self.call_fallible(block, func, args, result, UnwindAction::Continue, return_);
-
-            for flag in variant.drop_flags {
-                let func = self.lang_fn(LangItem::DurableSaveFlag);
-                let args = vec![self.reborrow_stream(block), Operand::Copy(flag)];
-                block =
-                    self.call_fallible(block, func, args, result, UnwindAction::Continue, return_);
-            }
 
             for field in variant.fields {
                 let next = self.block(false);
-                block = self.branch_on_drop_flag(block, field, next);
+                let name = self.str_const(field.name.as_str());
+                if field.drop_flag.is_some() {
+                    let moved = self.block(false);
+                    block = self.branch_on_drop_flag(block, field, moved);
+                    let func = self.lang_fn(LangItem::DurableSaveMoved);
+                    let args = vec![self.reborrow_stream(moved), name.clone()];
+                    let unwind = UnwindAction::Continue;
+                    let saved = self.call_fallible(moved, func, args, result, unwind, return_);
+                    self.terminate(saved, TerminatorKind::goto(next));
+                }
+
+                let func = self.lang_fn(LangItem::DurableSaveField);
+                let args = vec![self.reborrow_stream(block), name];
+                block =
+                    self.call_fallible(block, func, args, result, UnwindAction::Continue, return_);
 
                 let erased = self.tcx.lifetimes.re_erased;
                 let field_ref = self.temp(Ty::new_imm_ref(self.tcx, erased, field.ty));
@@ -146,14 +169,16 @@ impl<'tcx> DurableShimBuilder<'tcx> {
                 block = next;
             }
 
+            let func = self.lang_fn(LangItem::DurableSaveEnd);
+            let args = vec![self.reborrow_stream(block)];
+            block = self.call_fallible(block, func, args, result, UnwindAction::Continue, return_);
             self.return_ok(block);
         }
 
         // There is nothing meaningful to save once the coroutine has panicked.
         let poisoned = self.block(false);
         targets.push((CoroutineArgs::POISONED as u128, poisoned));
-        let state = self.u32_const(CoroutineArgs::POISONED as u32);
-        self.return_invalid_state(poisoned, state);
+        self.return_error(poisoned, LangItem::DurablePanicked, vec![]);
 
         let unreachable = self.block(false);
         self.terminate(unreachable, TerminatorKind::Unreachable);
@@ -171,38 +196,54 @@ impl<'tcx> DurableShimBuilder<'tcx> {
 
         let result = Place::return_place();
         let func = self.lang_fn(LangItem::DurableRestoreHeader);
-        let args = vec![self.reborrow_stream(entry), self.hash()];
-        let (read_header, state) =
-            self.call_and_unwrap(entry, func, args, UnwindAction::Continue, return_);
+        let args = vec![self.reborrow_stream(entry), self.function_name(), self.source_hash()];
+        let mut find_state =
+            self.call_fallible(entry, func, args, result, UnwindAction::Continue, return_);
 
-        let mut targets = Vec::new();
         for variant in self.variants() {
+            let func = self.lang_fn(LangItem::DurableRestoreState);
+            let name = self.str_const(variant.name.as_str());
+            let args = vec![self.reborrow_stream(find_state), name];
+            let (compared, is_same) =
+                self.call_and_unwrap(find_state, func, args, UnwindAction::Continue, return_);
+            find_state = self.block(false);
             let mut block = self.block(false);
-            targets.push((variant.index.as_u32() as u128, block));
+            self.switch(compared, Operand::Copy(is_same), vec![(0, find_state)], block);
 
             // Where to go if something fails, after an error and when unwinding. These blocks drop
             // everything that has been restored so far.
             let mut on_error = return_;
             let mut on_unwind = resume_unwind;
 
-            for flag in variant.drop_flags {
-                let func = self.lang_fn(LangItem::DurableRestoreFlag);
-                let args = vec![self.reborrow_stream(block)];
-                let value;
-                (block, value) =
-                    self.call_and_unwrap(block, func, args, UnwindAction::Continue, on_error);
-                self.assign(block, flag, Rvalue::Use(Operand::Copy(value), WithRetag::No));
+            for (flag, value) in variant.known_flags {
+                self.assign_flag(block, flag, self.bool_const(value));
             }
 
-            for field in variant.fields {
+            for (index, field) in variant.fields.into_iter().enumerate() {
                 let next = self.block(false);
-                block = self.branch_on_drop_flag(block, field, next);
+                let name = self.str_const(field.name.as_str());
+                let args = vec![self.reborrow_stream(block), name];
+                let unwind = UnwindAction::Cleanup(on_unwind);
+                if let Some(drop_flag) = field.drop_flag {
+                    let func = self.lang_fn(LangItem::DurableRestoreOptionalField);
+                    let is_present;
+                    (block, is_present) = self.call_and_unwrap(block, func, args, unwind, on_error);
+                    self.assign_flag(block, drop_flag, Operand::Copy(is_present));
+                    for &(flag, owner) in &variant.dependent_flags {
+                        if owner == index && flag != drop_flag {
+                            self.assign_flag(block, flag, Operand::Copy(is_present));
+                        }
+                    }
+                    block = self.branch_on_drop_flag(block, field, next);
+                } else {
+                    let func = self.lang_fn(LangItem::DurableRestoreField);
+                    block = self.call_fallible(block, func, args, result, unwind, on_error);
+                }
 
                 let field_ptr = self.temp(Ty::new_mut_ptr(self.tcx, field.ty));
                 self.assign(block, field_ptr, Rvalue::RawPtr(RawPtrKind::Mut, field.place));
                 let func = self.trait_fn(field.ty);
                 let args = vec![Operand::Move(field_ptr), self.reborrow_stream(block)];
-                let unwind = UnwindAction::Cleanup(on_unwind);
                 block = self.call_fallible(block, func, args, result, unwind, on_error);
                 self.terminate(block, TerminatorKind::goto(next));
                 block = next;
@@ -215,6 +256,11 @@ impl<'tcx> DurableShimBuilder<'tcx> {
                 );
             }
 
+            let func = self.lang_fn(LangItem::DurableRestoreEnd);
+            let args = vec![self.reborrow_stream(block)];
+            let unwind = UnwindAction::Cleanup(on_unwind);
+            block = self.call_fallible(block, func, args, result, unwind, on_error);
+
             let coroutine = self.coroutine();
             self.push(
                 block,
@@ -226,31 +272,43 @@ impl<'tcx> DurableShimBuilder<'tcx> {
             self.return_ok(block);
         }
 
-        let invalid_state = self.block(false);
-        self.return_invalid_state(invalid_state, Operand::Copy(state));
-        self.switch(read_header, Operand::Copy(state), targets, invalid_state);
+        let stream = self.reborrow_stream(find_state);
+        self.return_error(find_state, LangItem::DurableUnknownState, vec![stream]);
         self.into_mir()
+    }
+
+    fn durable_layout(&self) -> &'tcx DurableLayout {
+        let body = self.tcx.optimized_mir(self.coroutine_def_id);
+        let Some(layout) = body.coroutine.as_ref().and_then(|info| info.durable_layout.as_ref())
+        else {
+            span_bug!(body.span, "durable coroutine without durable layout");
+        };
+        layout
     }
 
     /// Everything that has to be saved, for all variants except for the poisoned one.
     fn variants(&self) -> Vec<Variant<'tcx>> {
         let tcx = self.tcx;
         let coroutine = self.coroutine();
-        let body = tcx.optimized_mir(self.coroutine_def_id);
-        let Some(layout) = body.coroutine.as_ref().and_then(|info| info.durable_layout.as_ref())
-        else {
-            span_bug!(body.span, "durable coroutine without durable layout");
-        };
+        let layout = self.durable_layout();
 
         let unresumed = VariantIdx::new(CoroutineArgs::UNRESUMED);
         let unresumed_place = tcx.mk_place_downcast_unnamed(coroutine, unresumed);
-        let upvars = self.args.upvar_tys().iter().enumerate().map(|(index, ty)| Field {
-            place: tcx.mk_place_field(unresumed_place, FieldIdx::new(index), ty),
-            ty,
-            drop_flag: None,
-        });
-        let mut variants =
-            vec![Variant { index: unresumed, drop_flags: Vec::new(), fields: upvars.collect() }];
+        let upvars = self.args.upvar_tys().iter().zip_eq(&layout.upvar_names).enumerate().map(
+            |(index, (ty, &name))| Field {
+                place: tcx.mk_place_field(unresumed_place, FieldIdx::new(index), ty),
+                ty,
+                name,
+                drop_flag: None,
+            },
+        );
+        let mut variants = vec![Variant {
+            index: unresumed,
+            name: layout.variant_names[unresumed],
+            known_flags: Vec::new(),
+            fields: upvars.collect(),
+            dependent_flags: Vec::new(),
+        }];
 
         for (index, tys) in self.args.state_tys(self.coroutine_def_id, tcx).enumerate() {
             if index == CoroutineArgs::UNRESUMED || index == CoroutineArgs::POISONED {
@@ -258,68 +316,71 @@ impl<'tcx> DurableShimBuilder<'tcx> {
             }
 
             let index = VariantIdx::new(index);
+            let name = layout.variant_names[index];
             let variant_place = tcx.mk_place_downcast_unnamed(coroutine, index);
             let tys: IndexVec<FieldIdx, Ty<'tcx>> = tys.collect();
             let field_states = &layout.variant_fields[index];
             assert_eq!(tys.len(), field_states.len());
 
-            let mut variant = Variant { index, drop_flags: Vec::new(), fields: Vec::new() };
+            let mut known_flags = Vec::new();
+            let mut dependent_flags = Vec::new();
+            let mut fields = Vec::new();
+            let mut field_indices = Vec::new();
             for (field, state) in field_states.iter_enumerated() {
                 let place = tcx.mk_place_field(variant_place, field, tys[field]);
-                let drop_flag = match *state {
-                    DurableField::DropFlag => {
-                        variant.drop_flags.push(place);
+                let (name, drop_flag) = match *state {
+                    DurableField::DropFlag(DurableDropFlag::Known(value)) => {
+                        known_flags.push((place, value));
+                        continue;
+                    }
+                    DurableField::DropFlag(DurableDropFlag::IsInit(owner)) => {
+                        dependent_flags.push((place, owner));
                         continue;
                     }
                     DurableField::Uninit => continue,
-                    DurableField::Init => None,
-                    DurableField::InitIf(flag) => {
-                        Some(tcx.mk_place_field(variant_place, flag, tys[flag]))
+                    DurableField::Init { name } => (name, None),
+                    DurableField::InitIf { name, flag } => {
+                        (name, Some(tcx.mk_place_field(variant_place, flag, tys[flag])))
                     }
                 };
-                variant.fields.push(Field { place, ty: tys[field], drop_flag });
+                field_indices.push(field);
+                fields.push(Field { place, ty: tys[field], name, drop_flag });
             }
-            variants.push(variant);
+            let dependent_flags = dependent_flags.into_iter().map(|(place, owner)| {
+                let owner = field_indices.iter().position(|&field| field == owner);
+                (place, owner.expect("drop flag of a field that is not saved"))
+            });
+            let dependent_flags = dependent_flags.collect();
+            variants.push(Variant { index, name, known_flags, fields, dependent_flags });
         }
         variants
     }
 
-    /// A hash that changes with everything that would make a saved state meaningless: the compiler,
-    /// the type of the coroutine including its generic arguments, its code and its layout.
-    fn hash(&self) -> Operand<'tcx> {
+    /// The path of the function together with its generic arguments, unless the user gave it another
+    /// name. This must not contain anything that depends on how the program is built.
+    fn function_name(&self) -> Operand<'tcx> {
         let tcx = self.tcx;
-        let body = tcx.optimized_mir(self.coroutine_def_id);
-        let layout = body.coroutine.as_ref().unwrap().durable_layout.as_ref().unwrap();
+        let fn_def_id = tcx.parent(self.coroutine_def_id);
+        let name = with_resolve_crate_name!(with_no_trimmed_paths!(with_no_visible_paths!({
+            let mut name = match find_attr!(tcx, fn_def_id, Durable(_, name) => *name).flatten() {
+                Some(name) => name.to_string(),
+                None => tcx.def_path_str(fn_def_id),
+            };
+            let args = self.args.parent_args().iter().filter(|arg| arg.as_region().is_none());
+            let args = args.map(|arg| arg.to_string()).join(", ");
+            if !args.is_empty() {
+                name.push_str(&format!("<{args}>"));
+            }
+            name
+        })));
+        self.str_const(&name)
+    }
+
+    fn source_hash(&self) -> Operand<'tcx> {
+        let [low, high] = self.durable_layout().source_hash;
+        let hash = u128::from(high) << 64 | u128::from(low);
         let typing_env = ty::TypingEnv::fully_monomorphized_no_rigid_aliases();
-        let type_hash = tcx.type_id_hash(self.self_ty);
-
-        // Notice changes to the definitions of the stored types, as far as possible.
-        let field_tys = self.args.state_tys(self.coroutine_def_id, tcx).flatten();
-        let type_layouts: Vec<_> = [self.self_ty]
-            .into_iter()
-            .chain(field_tys)
-            .map(|ty| {
-                let ty = tcx.normalize_erasing_regions(typing_env, ty::Unnormalized::new_wip(ty));
-                match tcx.layout_of(typing_env.as_query_input(ty)) {
-                    Ok(layout) => layout.layout,
-                    Err(err) => bug!("no layout for `{ty}` in durable coroutine: {err:?}"),
-                }
-            })
-            .collect();
-
-        let hash: Hash128 = tcx.with_stable_hashing_context(|mut hcx| {
-            let mut hasher = StableHasher::new();
-            hcx.while_hashing_spans(false, |hcx| {
-                tcx.sess.cfg_version.stable_hash(hcx, &mut hasher);
-                type_hash.stable_hash(hcx, &mut hasher);
-                layout.stable_hash(hcx, &mut hasher);
-                type_layouts.stable_hash(hcx, &mut hasher);
-            });
-            hasher.finish()
-        });
-        let hash = hash.as_u128();
-
-        self.constant(Const::from_bits(tcx, hash, typing_env, tcx.types.u128))
+        self.constant(Const::from_bits(self.tcx, hash, typing_env, self.tcx.types.u128))
     }
 
     fn block(&mut self, is_cleanup: bool) -> BasicBlock {
@@ -350,9 +411,18 @@ impl<'tcx> DurableShimBuilder<'tcx> {
         Operand::Constant(Box::new(ConstOperand { span: self.span, user_ty: None, const_ }))
     }
 
-    fn u32_const(&self, value: u32) -> Operand<'tcx> {
-        let typing_env = ty::TypingEnv::fully_monomorphized_no_rigid_aliases();
-        self.constant(Const::from_bits(self.tcx, value.into(), typing_env, self.tcx.types.u32))
+    fn bool_const(&self, value: bool) -> Operand<'tcx> {
+        self.constant(Const::from_bool(self.tcx, value))
+    }
+
+    fn str_const(&self, value: &str) -> Operand<'tcx> {
+        let alloc_id = self.tcx.allocate_bytes_dedup(value.as_bytes(), CTFE_ALLOC_SALT);
+        let value = ConstValue::Slice { alloc_id, meta: value.len() as u64 };
+        self.constant(Const::Val(value, Ty::new_static_str(self.tcx)))
+    }
+
+    fn assign_flag(&mut self, block: BasicBlock, flag: Place<'tcx>, value: Operand<'tcx>) {
+        self.assign(block, flag, Rvalue::Use(value, WithRetag::No));
     }
 
     fn lang_fn(&self, item: LangItem) -> Operand<'tcx> {
@@ -514,9 +584,9 @@ impl<'tcx> DurableShimBuilder<'tcx> {
         self.terminate(block, TerminatorKind::Return);
     }
 
-    /// Returns the error that the library has for variants which cannot be saved or restored.
-    fn return_invalid_state(&mut self, block: BasicBlock, state: Operand<'tcx>) {
-        let func = self.lang_fn(LangItem::DurableInvalidState);
+    /// Returns an error that is created by a function of the library.
+    fn return_error(&mut self, block: BasicBlock, func: LangItem, args: Vec<Operand<'tcx>>) {
+        let func = self.lang_fn(func);
         let error_ty = func.ty(&self.local_decls, self.tcx).fn_sig(self.tcx).output();
         let error_ty = self.tcx.instantiate_bound_regions_with_erased(error_ty);
         let error = self.temp(error_ty);
@@ -525,7 +595,7 @@ impl<'tcx> DurableShimBuilder<'tcx> {
             block,
             TerminatorKind::Call {
                 func,
-                args: [Spanned { node: state, span: DUMMY_SP }].into(),
+                args: args.into_iter().map(|node| Spanned { node, span: DUMMY_SP }).collect(),
                 destination: error,
                 target: Some(next),
                 unwind: UnwindAction::Continue,

@@ -45,7 +45,7 @@ impl NoArgsAttributeParser for UncheckedTypeAliasParser {
 /// `rustc_passes::check_attr` rejects it on functions that are not `async`.
 pub(crate) struct DurableParser;
 
-impl NoArgsAttributeParser for DurableParser {
+impl SingleAttributeParser for DurableParser {
     const PATH: &[Symbol] = &[sym::durable];
     const ALLOWED_TARGETS: AllowedTargets<'_> = AllowedTargets::AllowList(&[
         Allow(Target::Fn),
@@ -55,5 +55,31 @@ impl NoArgsAttributeParser for DurableParser {
         Allow(Target::Method(MethodKind::TraitImpl)),
     ]);
     const STABILITY: AttributeStability = unstable!(durable_coroutines);
-    const CREATE: fn(Span) -> AttributeKind = AttributeKind::Durable;
+    const TEMPLATE: AttributeTemplate = template!(Word, List: &[r#"name = "...""#]);
+
+    fn convert(cx: &mut AcceptContext<'_, '_>, args: &ArgParser) -> Option<AttributeKind> {
+        let name = match args {
+            ArgParser::NoArgs => None,
+            ArgParser::List(list) => {
+                let single = cx.expect_single(list)?;
+                let (key, value) = cx.expect_name_value(single, single.span(), Some(sym::name))?;
+                if key.name != sym::name {
+                    cx.adcx().expected_specific_argument(key.span, &[sym::name]);
+                    return None;
+                }
+                let name = cx.expect_string_literal(value)?;
+                if name.is_empty() {
+                    cx.adcx().expected_non_empty_string_literal(value.value_span);
+                    return None;
+                }
+                Some(name)
+            }
+            ArgParser::NameValue(_) => {
+                let attr_span = cx.attr_span;
+                cx.adcx().expected_list_or_no_args(attr_span);
+                return None;
+            }
+        };
+        Some(AttributeKind::Durable(cx.attr_span, name))
+    }
 }

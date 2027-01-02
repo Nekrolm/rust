@@ -1,8 +1,10 @@
 //@ edition: 2024
+//@ no-prefer-dynamic
 
 //! A minimal library side of `#[durable] async fn`: the lang items that the compiler needs, and
 //! a few types to test it with. The state is a list of tokens, so that tests can look at it.
 
+#![crate_type = "rlib"]
 #![feature(array_try_from_fn, lang_items)]
 
 use std::future::Future;
@@ -12,17 +14,21 @@ use std::task::{Context, Poll, Waker};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Token {
-    /// Only the first field of the header is an implementation detail of the compiler.
-    Header(u128, u32),
-    Flag(bool),
+    Header { function: String, source: u128, state: String },
+    Field(String),
+    Moved(String),
+    End,
     Int(u64),
     Str(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Error {
-    HashMismatch,
-    InvalidState(u32),
+    FunctionMismatch(String),
+    SourceMismatch,
+    UnknownState(String),
+    MissingField(&'static str),
+    Panicked,
     UnexpectedToken(Option<Token>),
     Custom(&'static str),
 }
@@ -33,6 +39,14 @@ pub trait Sink {
 
 pub trait Source {
     fn take(&mut self) -> Option<Token>;
+    /// Starts to read the fields of a future in the given state.
+    fn enter(&mut self, state: String);
+    fn state(&self) -> &str;
+    /// Continues after the field with this name, if there is one.
+    fn find(&mut self, name: &str) -> Result<bool, Error>;
+    fn is_moved(&mut self, name: &str) -> Result<bool, Error>;
+    /// Continues after the end of the fields.
+    fn leave(&mut self) -> Result<(), Error>;
 }
 
 #[lang = "durable"]
@@ -45,35 +59,83 @@ pub unsafe trait Durable: Sized {
 }
 
 #[lang = "durable_save_header"]
-fn save_header(out: &mut dyn Sink, hash: u128, state: u32) -> Result<(), Error> {
-    out.put(Token::Header(hash, state))
+fn save_header(
+    out: &mut dyn Sink,
+    function: &'static str,
+    source: u128,
+    state: &'static str,
+) -> Result<(), Error> {
+    out.put(Token::Header { function: function.to_owned(), source, state: state.to_owned() })
 }
 
-#[lang = "durable_save_flag"]
-fn save_flag(out: &mut dyn Sink, flag: bool) -> Result<(), Error> {
-    out.put(Token::Flag(flag))
+#[lang = "durable_save_field"]
+fn save_field(out: &mut dyn Sink, name: &'static str) -> Result<(), Error> {
+    out.put(Token::Field(name.to_owned()))
+}
+
+#[lang = "durable_save_moved"]
+fn save_moved(out: &mut dyn Sink, name: &'static str) -> Result<(), Error> {
+    out.put(Token::Moved(name.to_owned()))
+}
+
+#[lang = "durable_save_end"]
+fn save_end(out: &mut dyn Sink) -> Result<(), Error> {
+    out.put(Token::End)
+}
+
+#[lang = "durable_panicked"]
+fn panicked() -> Error {
+    Error::Panicked
 }
 
 #[lang = "durable_restore_header"]
-fn restore_header(src: &mut dyn Source, expected: u128) -> Result<u32, Error> {
+fn restore_header(
+    src: &mut dyn Source,
+    expected_function: &'static str,
+    expected_source: u128,
+) -> Result<(), Error> {
     match src.take() {
-        Some(Token::Header(hash, state)) if hash == expected => Ok(state),
-        Some(Token::Header(..)) => Err(Error::HashMismatch),
+        Some(Token::Header { function, source, state }) => {
+            if function != expected_function {
+                return Err(Error::FunctionMismatch(function));
+            }
+            if source != expected_source {
+                return Err(Error::SourceMismatch);
+            }
+            src.enter(state);
+            Ok(())
+        }
         token => Err(Error::UnexpectedToken(token)),
     }
 }
 
-#[lang = "durable_restore_flag"]
-fn restore_flag(src: &mut dyn Source) -> Result<bool, Error> {
-    match src.take() {
-        Some(Token::Flag(flag)) => Ok(flag),
-        token => Err(Error::UnexpectedToken(token)),
-    }
+#[lang = "durable_restore_state"]
+fn restore_state(src: &mut dyn Source, state: &'static str) -> Result<bool, Error> {
+    Ok(src.state() == state)
 }
 
-#[lang = "durable_invalid_state"]
-fn invalid_state(state: u32) -> Error {
-    Error::InvalidState(state)
+#[lang = "durable_restore_field"]
+fn restore_field(src: &mut dyn Source, name: &'static str) -> Result<(), Error> {
+    if src.find(name)? { Ok(()) } else { Err(Error::MissingField(name)) }
+}
+
+#[lang = "durable_restore_optional_field"]
+fn restore_optional_field(src: &mut dyn Source, name: &'static str) -> Result<bool, Error> {
+    if src.is_moved(name)? {
+        return Ok(false);
+    }
+    restore_field(src, name)?;
+    Ok(true)
+}
+
+#[lang = "durable_restore_end"]
+fn restore_end(src: &mut dyn Source) -> Result<(), Error> {
+    src.leave()
+}
+
+#[lang = "durable_unknown_state"]
+fn unknown_state(src: &mut dyn Source) -> Error {
+    Error::UnknownState(src.state().to_owned())
 }
 
 macro_rules! impl_int {
@@ -240,9 +302,59 @@ impl Sink for Tokens {
     }
 }
 
-impl Source for std::vec::IntoIter<Token> {
+struct Cursor {
+    tokens: Vec<Token>,
+    position: usize,
+    /// For each future its state and the position of its first field.
+    futures: Vec<(String, usize)>,
+}
+
+impl Cursor {
+    /// Searches the tokens of the current future, without those of futures in it. Continues after
+    /// the first one that matches, or after the end.
+    fn search(&mut self, is_match: impl Fn(&Token) -> bool) -> Result<bool, Error> {
+        let mut depth = 0;
+        for position in self.futures.last().unwrap().1.. {
+            self.position = position + 1;
+            match self.tokens.get(position) {
+                Some(Token::Header { .. }) => depth += 1,
+                Some(Token::End) if depth == 0 => return Ok(false),
+                Some(Token::End) => depth -= 1,
+                Some(token) if depth == 0 && is_match(token) => return Ok(true),
+                Some(_) => {}
+                None => return Err(Error::UnexpectedToken(None)),
+            }
+        }
+        unreachable!()
+    }
+}
+
+impl Source for Cursor {
     fn take(&mut self) -> Option<Token> {
-        self.next()
+        self.position += 1;
+        self.tokens.get(self.position - 1).cloned()
+    }
+
+    fn enter(&mut self, state: String) {
+        self.futures.push((state, self.position));
+    }
+
+    fn state(&self) -> &str {
+        &self.futures.last().unwrap().0
+    }
+
+    fn find(&mut self, name: &str) -> Result<bool, Error> {
+        self.search(|token| matches!(token, Token::Field(other) if other == name))
+    }
+
+    fn is_moved(&mut self, name: &str) -> Result<bool, Error> {
+        self.search(|token| matches!(token, Token::Moved(other) if other == name))
+    }
+
+    fn leave(&mut self) -> Result<(), Error> {
+        self.search(|_| false)?;
+        self.futures.pop();
+        Ok(())
     }
 }
 
@@ -252,24 +364,54 @@ pub fn save<F: Durable>(future: &F) -> Result<Vec<Token>, Error> {
     Ok(tokens.0)
 }
 
-/// Like `save`, but without the hashes.
+/// Like `save`, but without the hashes of the source.
 pub fn save_tokens<F: Durable>(future: &F) -> Vec<Token> {
     let mut tokens = save(future).unwrap();
     for token in &mut tokens {
-        if let Token::Header(hash, _) = token {
-            *hash = 0;
+        if let Token::Header { source, .. } = token {
+            *source = 0;
         }
     }
     tokens
 }
 
+pub fn header(function: &str, state: &str) -> Token {
+    Token::Header { function: function.to_owned(), source: 0, state: state.to_owned() }
+}
+
+pub fn field(name: &str) -> Token {
+    Token::Field(name.to_owned())
+}
+
+pub fn str(s: &str) -> Token {
+    Token::Str(s.to_owned())
+}
+
+/// The names of the state and of all fields, without those of inner futures.
+pub fn names<F: Durable>(future: &F) -> (String, Vec<String>) {
+    let mut tokens = save(future).unwrap().into_iter();
+    let Some(Token::Header { state, .. }) = tokens.next() else { panic!("not a future") };
+    let mut depth = 0;
+    let mut names = Vec::new();
+    for token in tokens {
+        match token {
+            Token::Header { .. } => depth += 1,
+            Token::End => depth -= 1,
+            Token::Field(name) if depth == 0 => names.push(name),
+            _ => {}
+        }
+    }
+    (state, names)
+}
+
 /// Restores a future of the type that `_like` returns.
 pub fn restore<F: Durable>(_like: impl FnOnce() -> F, tokens: Vec<Token>) -> Result<F, Error> {
     let mut slot = Box::<F>::new_uninit();
-    let mut source = tokens.into_iter();
+    let len = tokens.len();
+    let mut source = Cursor { tokens, position: 0, futures: Vec::new() };
     unsafe {
         F::restore(slot.as_mut_ptr(), &mut source)?;
-        assert_eq!(source.as_slice(), []);
+        assert_eq!(source.position, len);
         Ok(*slot.assume_init())
     }
 }

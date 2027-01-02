@@ -1,5 +1,5 @@
-//! Save the state of an `async fn` between two polls, and restore it in another process that runs
-//! the same binary.
+//! Save the state of an `async fn` between two polls, and restore it in another process, possibly on
+//! another platform.
 //!
 //! ```
 //! #![feature(durable_coroutines)]
@@ -38,9 +38,17 @@
 //!
 //! # What a snapshot is good for
 //!
-//! A snapshot can only be restored by the same binary. It contains a hash that catches different
-//! functions, changed functions and other compilers, but it does not cover everything that a function
-//! depends on, for instance a change in the meaning of a field in some serialized type.
+//! A snapshot refers to functions, suspension points and variables by name. So any program that
+//! contains the same functions can restore it: another build, one for another platform or one from
+//! another compiler. By default the source of the functions has to be the same, see
+//! [`restore_compatible`] for changed ones. Use `#[durable(name = "...")]` to give a function a name
+//! that does not change when it is moved or renamed.
+//!
+//! Values are stored with the names of their fields. So what is possible after a change of their types
+//! is up to serde, for instance `#[serde(default)]` for new fields.
+//!
+//! The hash of the source covers nothing that a function calls, and not what the values mean. A number
+//! that does not fit into `usize` on the other platform is an error.
 //!
 //! Everything that happened after the snapshot was taken will happen again when it is restored. So
 //! side effects between two suspension points have to be idempotent.
@@ -60,62 +68,71 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 mod combinators;
+mod format;
 mod time;
 
 pub use combinators::{Boxed, Join, JoinAll, boxed, join, join_all};
+pub use format::{Reader, Writer};
 pub use time::{Sleep, sleep, sleep_until};
-
-/// Where the state of a future is written to.
-pub trait Sink {
-    fn write_all(&mut self, bytes: &[u8]) -> Result<(), Error>;
-}
-
-impl Sink for Vec<u8> {
-    fn write_all(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        self.extend_from_slice(bytes);
-        Ok(())
-    }
-}
-
-/// Where the state of a future is read from.
-pub trait Source {
-    /// Returns the next `len` bytes.
-    fn read(&mut self, len: usize) -> Result<&[u8], Error>;
-}
-
-impl Source for &[u8] {
-    fn read(&mut self, len: usize) -> Result<&[u8], Error> {
-        self.split_off(..len).ok_or(Error::UnexpectedEnd)
-    }
-}
 
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
-    /// The snapshot belongs to another function, another version of it, or another compiler.
-    HashMismatch,
-    /// The future has panicked, or the snapshot is corrupt.
-    InvalidState(u32),
+    /// The snapshot belongs to another function, or to other generic arguments.
+    FunctionMismatch { expected: String, found: String },
+    /// The source of the function has changed since. See [`restore_compatible`].
+    SourceChanged { function: String },
+    /// The source of the function has changed, and the name is not unique. So it may mean something
+    /// else now.
+    AmbiguousName { function: String, name: String },
+    /// The function is not suspended in this state anymore.
+    UnknownState { function: String, state: String },
+    /// A variable has to have a value in this state, but the snapshot has none.
+    MissingValue { function: String, state: String, name: String },
+    /// A value could not be serialized or deserialized.
+    Value { name: Option<String>, message: String },
+    /// The future has panicked.
+    Panicked,
+    /// The snapshot was written by another version of this crate.
+    UnsupportedVersion(u64),
     /// The snapshot is corrupt.
-    InvalidFlag(u8),
+    Malformed,
     /// The snapshot is too short.
     UnexpectedEnd,
     /// The snapshot is too long.
     TrailingBytes(usize),
-    /// A value could not be serialized or deserialized.
-    Value(postcard::Error),
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::HashMismatch => write!(f, "the snapshot was taken of a different future"),
-            Error::InvalidState(2) => write!(f, "the future has panicked"),
-            Error::InvalidState(state) => write!(f, "the future has no state {state}"),
-            Error::InvalidFlag(flag) => write!(f, "invalid drop flag {flag}"),
+            Error::FunctionMismatch { expected, found } => {
+                write!(f, "the snapshot is from `{found}`, not from `{expected}`")
+            }
+            Error::SourceChanged { function } => {
+                write!(f, "`{function}` has been changed since the snapshot was taken")
+            }
+            Error::AmbiguousName { function, name } => write!(
+                f,
+                "`{function}` has been changed since the snapshot was taken, and `{name}` is ambiguous"
+            ),
+            Error::UnknownState { function, state } => {
+                write!(f, "`{function}` is not suspended at `{state}` anymore")
+            }
+            Error::MissingValue { function, state, name } => {
+                write!(f, "`{function}` needs a value of `{name}` at `{state}`")
+            }
+            Error::Value { name: Some(name), message } => {
+                write!(f, "invalid value of `{name}`: {message}")
+            }
+            Error::Value { name: None, message } => write!(f, "invalid value: {message}"),
+            Error::Panicked => write!(f, "the future has panicked"),
+            Error::UnsupportedVersion(version) => {
+                write!(f, "version {version} of the snapshot format is not supported")
+            }
+            Error::Malformed => write!(f, "the snapshot is corrupt"),
             Error::UnexpectedEnd => write!(f, "unexpected end of the snapshot"),
-            Error::TrailingBytes(len) => write!(f, "{len} unexpected bytes after the snapshot"),
-            Error::Value(error) => write!(f, "invalid value: {error}"),
+            Error::TrailingBytes(len) => write!(f, "{len} unexpected bytes in the snapshot"),
         }
     }
 }
@@ -139,7 +156,7 @@ impl std::error::Error for Error {}
 )]
 pub unsafe trait Durable: Sized {
     #[lang = "durable_save"]
-    fn save(&self, out: &mut dyn Sink) -> Result<(), Error>;
+    fn save(&self, out: &mut Writer) -> Result<(), Error>;
 
     /// Reads a value and writes it to `slot`. If this fails or panics, then `slot` is left
     /// uninitialized.
@@ -147,35 +164,24 @@ pub unsafe trait Durable: Sized {
     /// # Safety
     ///
     /// - `slot` must be valid for writes and aligned.
-    /// - What is read from `src` must have been written by `save` for the same type.
+    /// - What is read from `src` must have been written by `save` for the same type, or for one that
+    ///   is compatible with it.
     #[lang = "durable_restore"]
-    unsafe fn restore(slot: *mut Self, src: &mut dyn Source) -> Result<(), Error>;
+    unsafe fn restore(slot: *mut Self, src: &mut Reader<'_>) -> Result<(), Error>;
 }
 
-/// Values are prefixed with their size.
 #[diagnostic::do_not_recommend]
 unsafe impl<T: Serialize + DeserializeOwned> Durable for T {
-    fn save(&self, out: &mut dyn Sink) -> Result<(), Error> {
-        let bytes = postcard::to_allocvec(self).map_err(Error::Value)?;
-        out.write_all(&(bytes.len() as u64).to_le_bytes())?;
-        out.write_all(&bytes)
+    fn save(&self, out: &mut Writer) -> Result<(), Error> {
+        out.write(self)
     }
 
-    unsafe fn restore(slot: *mut Self, src: &mut dyn Source) -> Result<(), Error> {
-        let len = usize::try_from(u64::from_le_bytes(read_array(src)?));
-        let bytes = src.read(len.map_err(|_| Error::UnexpectedEnd)?)?;
-        let (value, rest) = postcard::take_from_bytes(bytes).map_err(Error::Value)?;
-        if !rest.is_empty() {
-            return Err(Error::TrailingBytes(rest.len()));
-        }
+    unsafe fn restore(slot: *mut Self, src: &mut Reader<'_>) -> Result<(), Error> {
+        let value = src.read()?;
         // SAFETY: Guaranteed by the caller.
         unsafe { slot.write(value) };
         Ok(())
     }
-}
-
-fn read_array<const N: usize>(src: &mut dyn Source) -> Result<[u8; N], Error> {
-    Ok(src.read(N)?.try_into().unwrap())
 }
 
 /// Reads a value that implements [`Durable`].
@@ -183,7 +189,7 @@ fn read_array<const N: usize>(src: &mut dyn Source) -> Result<[u8; N], Error> {
 /// # Safety
 ///
 /// See [`Durable::restore`].
-unsafe fn restore_value<T: Durable>(src: &mut dyn Source) -> Result<T, Error> {
+unsafe fn restore_value<T: Durable>(src: &mut Reader<'_>) -> Result<T, Error> {
     let mut slot = MaybeUninit::uninit();
     // SAFETY: The slot is valid, and it is initialized if this succeeds.
     unsafe {
@@ -192,49 +198,15 @@ unsafe fn restore_value<T: Durable>(src: &mut dyn Source) -> Result<T, Error> {
     }
 }
 
-// The following functions are called by the implementations that the compiler generates.
-
-#[lang = "durable_save_header"]
-fn save_header(out: &mut dyn Sink, hash: u128, state: u32) -> Result<(), Error> {
-    out.write_all(&hash.to_le_bytes())?;
-    out.write_all(&state.to_le_bytes())
-}
-
-#[lang = "durable_restore_header"]
-fn restore_header(src: &mut dyn Source, hash: u128) -> Result<u32, Error> {
-    if u128::from_le_bytes(read_array(src)?) != hash {
-        return Err(Error::HashMismatch);
-    }
-    Ok(u32::from_le_bytes(read_array(src)?))
-}
-
-#[lang = "durable_save_flag"]
-fn save_flag(out: &mut dyn Sink, flag: bool) -> Result<(), Error> {
-    out.write_all(&[flag as u8])
-}
-
-#[lang = "durable_restore_flag"]
-fn restore_flag(src: &mut dyn Source) -> Result<bool, Error> {
-    match read_array(src)? {
-        [0] => Ok(false),
-        [1] => Ok(true),
-        [flag] => Err(Error::InvalidFlag(flag)),
-    }
-}
-
-#[lang = "durable_invalid_state"]
-fn invalid_state(state: u32) -> Error {
-    Error::InvalidState(state)
-}
-
 /// Takes a snapshot of a future. The future is not changed and can be polled further.
 pub fn save<F: Future + Durable>(future: &F) -> Result<Vec<u8>, Error> {
-    let mut snapshot = Vec::new();
-    future.save(&mut snapshot)?;
-    Ok(snapshot)
+    let mut out = Writer::new();
+    future.save(&mut out)?;
+    Ok(out.finish())
 }
 
-/// Restores a future from a snapshot.
+/// Restores a future from a snapshot. The source of all durable functions in it must not have
+/// changed, apart from comments and formatting.
 ///
 /// The type of the future cannot be named in most cases. See [`restore_like`] for that.
 ///
@@ -243,17 +215,39 @@ pub fn save<F: Future + Durable>(future: &F) -> Result<Vec<u8>, Error> {
 /// The snapshot must have been returned by [`save`], and it must not have been changed since. It
 /// tells where to continue in the code of the future and what its variables contain, so one from an
 /// untrusted source can put the future into a state that is impossible otherwise.
-pub unsafe fn restore<F: Future + Durable>(mut snapshot: &[u8]) -> Result<F, Error> {
+pub unsafe fn restore<F: Future + Durable>(snapshot: &[u8]) -> Result<F, Error> {
+    // SAFETY: Guaranteed by the caller.
+    unsafe { restore_from(Reader::new(snapshot, false)?) }
+}
+
+/// Like [`restore`], but the durable functions may have been changed since the snapshot was taken.
+///
+/// This succeeds if each function still has a suspension point with the same name, and if the
+/// snapshot has a value for everything that the function now needs there. Variables that do not exist
+/// anymore are ignored.
+///
+/// A suspension point has the name of what is awaited: `price` for `price(item).await`, and also for
+/// `let price = fetch(item); price.await`. If a name is not unique in the function then snapshots at
+/// this point, or with values of this variable, are rejected after a change.
+///
+/// # Safety
+///
+/// See [`restore`]. In addition, the changed function has to work with the values that the previous
+/// version has computed. Nobody checks what they mean.
+pub unsafe fn restore_compatible<F: Future + Durable>(snapshot: &[u8]) -> Result<F, Error> {
+    // SAFETY: Guaranteed by the caller.
+    unsafe { restore_from(Reader::new(snapshot, true)?) }
+}
+
+unsafe fn restore_from<F: Durable>(mut src: Reader<'_>) -> Result<F, Error> {
     let mut slot = Box::<F>::new_uninit();
     // SAFETY: The slot is valid, and it is initialized if this succeeds.
     let future = unsafe {
-        F::restore(slot.as_mut_ptr(), &mut snapshot)?;
+        F::restore(slot.as_mut_ptr(), &mut src)?;
         *slot.assume_init()
     };
-    match snapshot.len() {
-        0 => Ok(future),
-        len => Err(Error::TrailingBytes(len)),
-    }
+    src.finish()?;
+    Ok(future)
 }
 
 /// Restores a future of the type that `_like` returns. The function is not called.
@@ -268,6 +262,23 @@ where
 {
     // SAFETY: Guaranteed by the caller.
     unsafe { restore(snapshot) }
+}
+
+/// [`restore_compatible`] for a future of the type that `_like` returns. The function is not called.
+///
+/// # Safety
+///
+/// See [`restore_compatible`].
+pub unsafe fn restore_compatible_like<Args, F>(
+    _like: F,
+    snapshot: &[u8],
+) -> Result<F::Output, Error>
+where
+    Args: Tuple,
+    F: FnOnce<Args, Output: Future + Durable>,
+{
+    // SAFETY: Guaranteed by the caller.
+    unsafe { restore_compatible(snapshot) }
 }
 
 /// Polls a future without a way to be woken up.
