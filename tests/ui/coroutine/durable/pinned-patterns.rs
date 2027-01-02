@@ -1,4 +1,4 @@
-// Various ways to create references that are alive while a `#[durable(pinned)]` future is suspended.
+// Various references that are alive while a `#[durable(pinned)]` future is suspended.
 //@ edition: 2024
 //@ aux-build: durable_rt.rs
 //@ revisions: old next opt
