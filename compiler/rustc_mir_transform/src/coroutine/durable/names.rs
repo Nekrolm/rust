@@ -9,18 +9,28 @@
 //! only mean the same thing as long as the source of the function does not change. The library relies
 //! on `#` and `@` to recognize them.
 
+use rustc_abi::FieldIdx;
+use rustc_attr_ir::find_attr;
 use rustc_data_structures::fx::FxIndexMap;
 use rustc_hir as hir;
 use rustc_hir::HirId;
+use rustc_hir::def::DefKind;
 use rustc_hir::def_id::LocalDefId;
 use rustc_hir::intravisit::{self, Visitor};
+use rustc_index::IndexVec;
 use rustc_lexer::{FrontmatterAllowed, TokenKind};
+use rustc_middle::hir::nested_filter;
 use rustc_middle::mir::*;
 use rustc_middle::ty::TyCtxt;
 use rustc_span::{BytePos, SourceFileHash, SourceFileHashAlgorithm, Span, Symbol, sym};
 
 pub(super) struct Names {
+    coroutine: LocalDefId,
     source: Source,
+    /// The names of the upvars and the spans of their definitions.
+    upvars: IndexVec<FieldIdx, (Symbol, Span)>,
+    /// Locals that hold an upvar after the coroutine has been resumed.
+    captures: FxIndexMap<Local, FieldIdx>,
     /// All bindings with the same name, in the order of the source.
     bindings: FxIndexMap<Symbol, Vec<Span>>,
     /// The name of what is awaited by a `yield` with this span. There is more than one if a macro
@@ -29,9 +39,23 @@ pub(super) struct Names {
 }
 
 impl Names {
-    pub(super) fn new(tcx: TyCtxt<'_>, coroutine: LocalDefId) -> Self {
-        let fn_hir_id = tcx.local_def_id_to_hir_id(tcx.local_parent(coroutine));
+    pub(super) fn new<'tcx>(
+        tcx: TyCtxt<'tcx>,
+        body: &Body<'tcx>,
+        captures: &[(Local, FieldIdx)],
+    ) -> Self {
+        let coroutine = hir_coroutine(tcx, body);
+        let source = tcx.coroutine_source_def_id(coroutine.to_def_id()).expect_local();
+        let source_span = tcx.hir_span_with_body(tcx.local_def_id_to_hir_id(source));
+
+        let (upvars, _) = super::captures(tcx, body);
         let mut collector = Collector { tcx, bindings: FxIndexMap::default(), awaits: Vec::new() };
+        // These are variables of the coroutine like all others, except that they are defined outside
+        // of it. Arguments are not among them, as the desugaring has its own bindings for them.
+        for &(_, field) in captures {
+            let (name, span) = upvars[field];
+            collector.bindings.entry(name).or_default().push(span);
+        }
         collector.visit_body(tcx.hir_body_owned_by(coroutine));
 
         let (spans, mut names): (Vec<_>, Vec<_>) = collector.awaits.into_iter().unzip();
@@ -42,7 +66,10 @@ impl Names {
         }
 
         Names {
-            source: Source::new(tcx, tcx.hir_span_with_body(fn_hir_id)),
+            coroutine,
+            source: Source::new(tcx, source_span),
+            upvars,
+            captures: captures.iter().copied().collect(),
             bindings: collector.bindings,
             awaits,
         }
@@ -51,6 +78,31 @@ impl Names {
     /// A hash of the source of the function.
     pub(super) fn source_hash(&self) -> u128 {
         self.source.hash
+    }
+
+    /// Names of the upvars, which are the fields of the unresumed state.
+    pub(super) fn upvars(&self) -> Vec<Symbol> {
+        unique_names(self.upvars.iter().map(|(name, _)| name.to_string()).collect())
+    }
+
+    /// The name of an async block or async closure within the item that it is in, unless the user
+    /// gave it one. Items have a name already.
+    ///
+    /// Only what is `#[durable]` counts, so that it does not matter which other closures there are.
+    pub(super) fn anonymous_name(&self, tcx: TyCtxt<'_>) -> Option<Symbol> {
+        let source = tcx.coroutine_source_def_id(self.coroutine.to_def_id()).expect_local();
+        if !tcx.is_closure_like(source.to_def_id())
+            || find_attr!(tcx, source, Durable { name: Some(_), .. })
+        {
+            return None;
+        }
+
+        let mut collector = AnonymousCollector { tcx, found: Vec::new() };
+        let root = tcx.typeck_root_def_id_local(source);
+        collector.visit_body(tcx.hir_body_owned_by(root));
+        let index = collector.found.iter().position(|&(other, _)| other == source);
+        let names = collector.found.into_iter().map(|(_, name)| name.to_owned()).collect();
+        Some(unique_names(names)[index.expect("durable coroutine is not in the body of its item")])
     }
 
     /// Names of suspension points, which are given by the spans of their `yield`s.
@@ -75,6 +127,11 @@ impl Names {
     }
 
     fn local(&self, body: &Body<'_>, local: Local) -> String {
+        if let Some(&field) = self.captures.get(&local) {
+            let (name, span) = self.upvars[field];
+            return self.binding(name, span);
+        }
+
         let span = body.local_decls[local].source_info.span;
         let user_name = body.var_debug_info.iter().find_map(|info| match info.value {
             VarDebugInfoContents::Place(place) if place.as_local() == Some(local) => {
@@ -89,6 +146,11 @@ impl Names {
             // There is only one at a time.
             return "<awaited>".to_owned();
         }
+        self.binding(name, span)
+    }
+
+    /// The name of a variable, which is given by the span of its definition.
+    fn binding(&self, name: Symbol, span: Span) -> String {
         match self.bindings.get(&name).map_or(&[][..], |spans| spans) {
             [_] => name.to_string(),
             spans => {
@@ -102,7 +164,7 @@ impl Names {
     }
 }
 
-pub(super) fn unique_names(mut names: Vec<String>) -> Vec<Symbol> {
+fn unique_names(mut names: Vec<String>) -> Vec<Symbol> {
     number_duplicates(&mut names);
     names.into_iter().map(|name| Symbol::intern(&name)).collect()
 }
@@ -178,6 +240,44 @@ impl Source {
             self.tokens.partition_point(|&start| start < offset)
         };
         format!("@{}..{}", index(span.lo()), index(span.hi()))
+    }
+}
+
+/// Returns the coroutine that `body` comes from. This is another one only for the by-move bodies of
+/// async closures, which do not exist in HIR.
+pub(super) fn hir_coroutine(tcx: TyCtxt<'_>, body: &Body<'_>) -> LocalDefId {
+    let def_id = body.source.def_id();
+    if tcx.def_kind(def_id) == DefKind::SyntheticCoroutineBody {
+        tcx.coroutine_for_closure(tcx.parent(def_id)).expect_local()
+    } else {
+        def_id.expect_local()
+    }
+}
+
+/// Finds all durable async blocks and async closures without a name, including nested ones.
+struct AnonymousCollector<'tcx> {
+    tcx: TyCtxt<'tcx>,
+    found: Vec<(LocalDefId, &'static str)>,
+}
+
+impl<'tcx> Visitor<'tcx> for AnonymousCollector<'tcx> {
+    type NestedFilter = nested_filter::OnlyBodies;
+
+    fn maybe_tcx(&mut self) -> TyCtxt<'tcx> {
+        self.tcx
+    }
+
+    fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+        if let hir::ExprKind::Closure(closure) = expr.kind
+            && find_attr!(self.tcx, closure.def_id, Durable { name: None, .. })
+        {
+            let name = match closure.kind {
+                hir::ClosureKind::CoroutineClosure(_) => "{async closure}",
+                _ => "{async block}",
+            };
+            self.found.push((closure.def_id, name));
+        }
+        intravisit::walk_expr(self, expr);
     }
 }
 

@@ -7,47 +7,62 @@ LL | struct T;
    |
    = help: the `durable` attribute can only be applied to functions
 
-error: the `durable` attribute cannot be used on closures
-  --> $DIR/attr-targets.rs:46:15
+error: the `durable` attribute cannot be used on expressions
+  --> $DIR/attr-targets.rs:61:15
    |
 LL |     let _ = #[durable]
    |               ^^^^^^^
-LL |     async {};
+LL |     1;
    |
-   = help: the `durable` attribute can be applied to functions and methods
+   = help: the `durable` attribute can only be applied to functions
 
-error: the `durable` attribute cannot be used on closures
-  --> $DIR/attr-targets.rs:48:15
-   |
-LL |     let _ = #[durable]
-   |               ^^^^^^^
-LL |     async || {};
-   |
-   = help: the `durable` attribute can be applied to functions and methods
-
-error: `#[durable]` can only be applied to `async fn`
+error: `#[durable]` can only be applied to `async fn`, async blocks and async closures
   --> $DIR/attr-targets.rs:33:1
    |
 LL | #[durable]
    | ^^^^^^^^^^
 LL | fn not_async() {}
-   | ----------------- not an `async fn`
+   | ----------------- not `async`
 
-error: `#[durable]` can only be applied to `async fn`
+error: `#[durable]` can only be applied to `async fn`, async blocks and async closures
   --> $DIR/attr-targets.rs:36:1
    |
 LL | #[durable]
    | ^^^^^^^^^^
 LL | gen fn generator() -> u8 {}
-   | --------------------------- not an `async fn`
+   | --------------------------- not `async`
 
-error: `#[durable]` can only be applied to `async fn`
+error: `#[durable]` can only be applied to `async fn`, async blocks and async closures
   --> $DIR/attr-targets.rs:39:1
    |
 LL | #[durable]
    | ^^^^^^^^^^
 LL | async gen fn async_generator() -> u8 {}
-   | --------------------------------------- not an `async fn`
+   | --------------------------------------- not `async`
 
-error: aborting due to 6 previous errors
+error: `#[durable]` can only be applied to `async fn`, async blocks and async closures
+  --> $DIR/attr-targets.rs:55:13
+   |
+LL |     let _ = #[durable]
+   |             ^^^^^^^^^^
+LL |     || {};
+   |     ----- not `async`
+
+error: `#[durable]` can only be applied to `async fn`, async blocks and async closures
+  --> $DIR/attr-targets.rs:57:13
+   |
+LL |     let _ = #[durable]
+   |             ^^^^^^^^^^
+LL |     gen { yield 1 };
+   |     --------------- not `async`
+
+error: `#[durable]` can only be applied to `async fn`, async blocks and async closures
+  --> $DIR/attr-targets.rs:59:13
+   |
+LL |     let _ = #[durable]
+   |             ^^^^^^^^^^
+LL |     async gen { yield 1 };
+   |     --------------------- not `async`
+
+error: aborting due to 8 previous errors
 

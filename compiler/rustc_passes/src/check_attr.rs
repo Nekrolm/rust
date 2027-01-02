@@ -182,8 +182,8 @@ impl<'tcx> CheckAttrVisitor<'tcx> {
                 self.check_proc_macro(hir_id, target, ProcMacroKind::Derive)
             }
             AttributeKind::MayDangle(attr_span) => self.check_may_dangle(hir_id, *attr_span),
-            AttributeKind::Durable { span: attr_span, .. } => {
-                self.check_durable(*attr_span, span, hir_id, target)
+            AttributeKind::Durable { span: attr_span, pinned, .. } => {
+                self.check_durable(*attr_span, *pinned, span, hir_id, target)
             }
             AttributeKind::Doc(attr) => self.check_doc_attrs(attr, hir_id, target),
             AttributeKind::EiiImpl(eii_impl) => self.check_eii_impl(eii_impl),
@@ -765,13 +765,31 @@ impl<'tcx> CheckAttrVisitor<'tcx> {
         }
     }
 
-    /// Checks that `#[durable]` is applied to an `async fn`.
-    fn check_durable(&self, attr_span: Span, span: Span, hir_id: HirId, target: Target) {
-        // The attribute parser has already complained about everything that is not a function.
-        if matches!(target, Target::Fn | Target::Method(_))
-            && !self.tcx.asyncness(hir_id.owner).is_async()
-        {
+    /// Checks that `#[durable]` is applied to an `async fn`, an async block or an async closure.
+    fn check_durable(
+        &self,
+        attr_span: Span,
+        pinned: bool,
+        span: Span,
+        hir_id: HirId,
+        target: Target,
+    ) {
+        let is_async = match target {
+            Target::Fn | Target::Method(_) => self.tcx.asyncness(hir_id.owner).is_async(),
+            Target::Closure => matches!(
+                self.tcx.hir_node(hir_id).expect_closure().kind,
+                hir::ClosureKind::Coroutine(hir::CoroutineKind::Desugared(
+                    hir::CoroutineDesugaring::Async,
+                    hir::CoroutineSource::Block,
+                )) | hir::ClosureKind::CoroutineClosure(hir::CoroutineDesugaring::Async)
+            ),
+            // The attribute parser has already complained about everything else.
+            _ => return,
+        };
+        if !is_async {
             self.dcx().emit_err(diagnostics::DurableNotAsync { attr_span, span });
+        } else if pinned && target == Target::Closure {
+            self.dcx().emit_err(diagnostics::DurablePinnedNotFn { attr_span, span });
         }
     }
 

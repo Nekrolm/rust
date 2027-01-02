@@ -323,15 +323,27 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             && let parent_hir_id =
                 self.tcx.local_def_id_to_hir_id(self.tcx.local_parent(closure_def_id))
             && let parent_ty = self.node_ty(parent_hir_id)
-            && let hir::CaptureBy::Value { move_kw } =
-                self.tcx.hir_node(parent_hir_id).expect_closure().capture_clause
+            && let parent_closure = self.tcx.hir_node(parent_hir_id).expect_closure()
         {
-            // (1.) Closure signature inference forced this closure to `FnOnce`.
-            if let Some(ty::ClosureKind::FnOnce) = self.closure_kind(parent_ty) {
-                capture_clause = hir::CaptureBy::Value { move_kw };
+            // (3.) The coroutine is durable, so it must not borrow from anything. This is more than
+            // just a convenience: a by-move body is not borrow-checked on its own. If borrowck only
+            // saw a borrow of the parent closure, then it would miss that it is a self-borrow in the
+            // by-move body, where it must not be alive across an `.await` as the coroutine is movable.
+            if self.tcx.coroutine_is_durable(closure_def_id.to_def_id()) {
+                if let hir::CaptureBy::Value { .. } = parent_closure.capture_clause {
+                    capture_clause = parent_closure.capture_clause;
+                } else if let [capture, ..] = parent_closure.explicit_captures {
+                    let move_kw = self.tcx.hir_span(capture.var_hir_id);
+                    capture_clause = hir::CaptureBy::Value { move_kw };
+                }
             }
-            // (2.) The way that the closure uses its upvars means it's `FnOnce`.
-            else if self.coroutine_body_consumes_upvars(closure_def_id, body) {
+            // The other cases are only about closures that are `move`.
+            else if let hir::CaptureBy::Value { move_kw } = parent_closure.capture_clause
+                // (1.) Closure signature inference forced this closure to `FnOnce`.
+                && (matches!(self.closure_kind(parent_ty), Some(ty::ClosureKind::FnOnce))
+                // (2.) The way that the closure uses its upvars means it's `FnOnce`.
+                || self.coroutine_body_consumes_upvars(closure_def_id, body))
+            {
                 capture_clause = hir::CaptureBy::Value { move_kw };
             }
         }

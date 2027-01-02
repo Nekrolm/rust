@@ -6,7 +6,7 @@
 //!
 //! For WebAssembly there is no `main`, but the same as functions.
 
-#![feature(durable_coroutines)]
+#![feature(durable_coroutines, stmt_expr_attributes)]
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -68,9 +68,13 @@ async fn order(customer: String, names: Vec<String>, limit: usize, note: Option<
 
     let total: u64 = items.iter().map(|item| item.price).sum();
     let weight: f64 = items.iter().map(|item| item.weight).sum();
-    let paid = pause();
-    paid.await;
-    format!("{customer} paid {total} for {} items, {weight} kg [{log}]", items.len())
+    let count = items.len();
+    let receipt = #[durable]
+    async move {
+        pause().await;
+        format!("{customer} paid {total} for {count} items, {weight} kg [{log}]")
+    };
+    receipt.await
 }
 
 struct Shop {

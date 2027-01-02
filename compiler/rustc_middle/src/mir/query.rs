@@ -71,9 +71,9 @@ pub struct CoroutineLayout<'tcx> {
 #[derive(Clone, Debug, PartialEq, Eq, TyEncodable, TyDecodable, StableHash)]
 #[derive(TypeFoldable, TypeVisitable)]
 pub struct DurableLayout<'tcx> {
-    /// Parallel to `CoroutineLayout::variant_fields`. Upvars are not part of this: an `async fn`
-    /// moves all of them into locals before its first suspension point, so they only hold a value
-    /// in the unresumed state.
+    /// Parallel to `CoroutineLayout::variant_fields`. Upvars are not part of this: all of them are
+    /// moved into locals before the first suspension point, so they only hold a value in the
+    /// unresumed state.
     pub variant_fields: IndexVec<VariantIdx, IndexVec<FieldIdx, DurableField>>,
 
     /// The references in each variant, for coroutines of `#[durable(pinned)] async fn`. They have to
@@ -85,6 +85,10 @@ pub struct DurableLayout<'tcx> {
 
     /// Names of the upvars, which are the fields of the unresumed variant.
     pub upvar_names: Vec<Symbol>,
+
+    /// For async blocks and async closures that the user did not name, what to call them within the
+    /// item that they are in.
+    pub anonymous_name: Option<Symbol>,
 
     /// Hash of the source of the function. It is the same for all platforms, build options and
     /// compilers.
@@ -206,6 +210,9 @@ pub struct DurableInitState<'tcx> {
 
     /// All drop flags, together with the local that they or one of its parts belong to.
     pub drop_flags: Vec<(Local, Local)>,
+
+    /// Locals that upvars have been moved into, unless this was done by the desugaring.
+    pub captures: Vec<(Local, FieldIdx)>,
 }
 
 #[derive(Clone, Debug, TyEncodable, TyDecodable, StableHash)]

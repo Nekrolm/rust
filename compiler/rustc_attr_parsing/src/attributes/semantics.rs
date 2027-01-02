@@ -42,7 +42,8 @@ impl NoArgsAttributeParser for UncheckedTypeAliasParser {
 }
 
 /// `#[durable]` is not checked against `async` here, because targets do not carry that information.
-/// `rustc_passes::check_attr` rejects it on functions that are not `async`.
+/// `rustc_passes::check_attr` rejects it on functions and closures that are not `async`. Async blocks
+/// are closures as far as targets are concerned.
 pub(crate) struct DurableParser;
 
 impl SingleAttributeParser for DurableParser {
@@ -53,6 +54,7 @@ impl SingleAttributeParser for DurableParser {
         Allow(Target::Method(MethodKind::Trait { body: false })),
         Allow(Target::Method(MethodKind::Trait { body: true })),
         Allow(Target::Method(MethodKind::TraitImpl)),
+        Allow(Target::Closure),
     ]);
     const STABILITY: AttributeStability = unstable!(durable_coroutines);
     const TEMPLATE: AttributeTemplate = template!(Word, List: &[r#"name = "...""#, "pinned"]);

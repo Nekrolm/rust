@@ -1,4 +1,4 @@
-//! Save the state of an `async fn` between two polls, and restore it in another process, possibly on
+//! Save the state of an `async fn` or an async block between two polls, and restore it in another process, possibly on
 //! another platform.
 //!
 //! ```
@@ -28,7 +28,7 @@
 //! # What can be saved
 //!
 //! The compiler implements [`Durable`] for the future of a `#[durable] async fn` if everything that
-//! it stores is `Durable`: its arguments and all values that are alive across an `.await`, including
+//! it stores is `Durable`: its arguments, and all values that are alive across an `.await`, including
 //! the awaited futures. That applies to everything that implements both `Serialize` and
 //! `DeserializeOwned`, and to the futures of other durable functions. Borrows across an `.await` are
 //! an error, unless the function is pinned.
@@ -89,6 +89,44 @@
 //!
 //! Containers of futures, like `Pin<Box<F>>` and `Vec<F>`, are not serializable. Use [`boxed`],
 //! [`join`] and [`join_all`] instead.
+//!
+//! # Async blocks and closures
+//!
+//! `#[durable]` also works for async blocks and async closures. What they capture is saved like the
+//! arguments of a function. It has to be moved into them, so they usually need `move`. Attributes on
+//! expressions need `#![feature(stmt_expr_attributes)]`.
+//!
+//! ```
+//! #![feature(durable_coroutines, stmt_expr_attributes)]
+//! # use std::time::Duration;
+//! use durable::Durable;
+//!
+//! fn greet(name: String) -> impl Future<Output = String> + Durable + Unpin {
+//!     let greeting = format!("Hello, {name}!");
+//!     #[durable(name = "greet")]
+//!     async move {
+//!         durable::sleep(Duration::from_millis(10)).await;
+//!         greeting
+//!     }
+//! }
+//!
+//! # fn main() -> Result<(), durable::Error> {
+//! let mut future = greet("world".to_owned());
+//! assert!(durable::poll_once(&mut future).is_pending());
+//! let snapshot = durable::save(&future)?;
+//!
+//! let future = unsafe { durable::restore_like(greet, &snapshot)? };
+//! assert_eq!(durable::block_on(future), "Hello, world!");
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! The future of an async closure owns everything that it uses. So a closure that captures something
+//! which is not `Copy` can only be called once. If it implements `Clone`, call a clone of it instead.
+//! What is `Copy` is copied into each future, so changes are not visible to the next one.
+//!
+//! Without a name, they are called after the function that they are in: `greet::{async block}`, with a
+//! number if there is more than one.
 //!
 //! # What a snapshot is good for
 //!
@@ -209,7 +247,7 @@ impl std::error::Error for Error {}
 
 /// Types whose values can be stored in a durable future.
 ///
-/// The compiler implements this for the futures of `#[durable] async fn`.
+/// The compiler implements this for the futures of everything that is `#[durable]`.
 ///
 /// # Safety
 ///
@@ -219,9 +257,9 @@ impl std::error::Error for Error {}
 #[diagnostic::on_unimplemented(
     message = "`{Self}` cannot be saved in a durable future",
     note = "values that are alive across an `.await` of a durable future have to implement \
-            `Serialize` and `DeserializeOwned`, or be the future of another `#[durable] async fn`",
-    note = "references cannot be saved, so a borrow has to end before the `.await`, unless the function \
-            is `#[durable(pinned)]`"
+            `Serialize` and `DeserializeOwned`, or be a `#[durable]` future themselves",
+    note = "references cannot be saved, so a borrow has to end before the `.await`, and async blocks \
+            and closures have to be `move` to own what they capture"
 )]
 pub unsafe trait Durable: Sized {
     #[lang = "durable_save"]
@@ -381,7 +419,8 @@ pub unsafe fn restore<F: Future + Durable>(snapshot: &[u8]) -> Result<F, Error> 
 ///
 /// A suspension point has the name of what is awaited: `price` for `price(item).await`, and also for
 /// `let price = fetch(item); price.await`. If a name is not unique in the function then snapshots at
-/// this point, or with values of this variable, are rejected after a change.
+/// this point, or with values of this variable, are rejected after a change. The same is true for an
+/// async block if there are others in the same function, unless it has a name.
 ///
 /// # Safety
 ///

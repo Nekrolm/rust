@@ -1877,7 +1877,11 @@ impl<'a, 'tcx> MirBorrowckCtxt<'a, '_, 'tcx> {
                 self.retrieve_borrow_spans(borrow).var_or_use(),
                 yield_span,
             );
-            if self.infcx.tcx.coroutine_is_durable(self.body.source.def_id()) {
+            let tcx = self.infcx.tcx;
+            let def_id = self.body.source.def_id();
+            if tcx.coroutine_is_durable(def_id)
+                && !tcx.is_closure_like(tcx.coroutine_source_def_id(def_id))
+            {
                 err.help("a `#[durable(pinned)]` future can hold borrows, but it cannot be moved");
             }
 
