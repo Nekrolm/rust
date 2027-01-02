@@ -1,4 +1,5 @@
-//! Shims that implement the `Durable` lang trait for coroutines of `#[durable] async fn`.
+//! Shims that implement the `Durable` lang trait for coroutines of `#[durable] async fn`, and
+//! `DurablePinned` for those of `#[durable(pinned)] async fn`.
 //!
 //! What a saved coroutine looks like is up to the library. The shims call its functions with:
 //!
@@ -10,6 +11,12 @@
 //!
 //! Nothing in there depends on MIR or on the layout of the coroutine, so a program can restore what
 //! another build of it has saved. Values are looked up by name.
+//!
+//! References are not values. `DurablePinned` has a separate function that borrows everything again,
+//! which is called after a coroutine has been restored. Saving reads all values, which invalidates
+//! mutable references to them, so it is necessary after that as well. This function expects that the
+//! arguments of the coroutine which are references are present, no matter in which state it is. For a
+//! future that is awaited by another durable coroutine, the shim of the latter writes them.
 //!
 //! Compared to the `Clone` shim of coroutines, the calls of these shims return a `Result` rather than
 //! the value itself. So besides unwinding there is a second way for them to fail.
@@ -23,19 +30,26 @@ use rustc_hir::def_id::DefId;
 use rustc_index::{Idx, IndexVec};
 use rustc_middle::mir::interpret::CTFE_ALLOC_SALT;
 use rustc_middle::mir::*;
+use rustc_middle::ty::adjustment::PointerCoercion;
 use rustc_middle::ty::print::{
     with_no_trimmed_paths, with_no_visible_paths, with_resolve_crate_name,
 };
-use rustc_middle::ty::{self, CoroutineArgs, CoroutineArgsExt, Ty, TyCtxt};
+use rustc_middle::ty::{
+    self, CoroutineArgs, CoroutineArgsExt, Ty, TyCtxt, TypeFoldable, Unnormalized,
+};
 use rustc_span::{DUMMY_SP, Span, Spanned, Symbol, bug, span_bug};
 use tracing::instrument;
 
 use super::{local_decls_for_sig, new_body};
+use crate::deref_separator::Derefer;
+use crate::elaborate_box_derefs::ElaborateBoxDerefs;
+use crate::erase_deref_temps::EraseDerefTemps;
+use crate::{MirPass, coroutine};
 
 const OK: VariantIdx = VariantIdx::ZERO;
 const ERR: VariantIdx = VariantIdx::from_usize(1);
 
-/// Builds a shim for a method of `Durable`, which is given by `def_id`.
+/// Builds a shim for a method of `Durable` or `DurablePinned`, which is given by `def_id`.
 #[instrument(level = "debug", skip(tcx), ret)]
 pub(super) fn build_durable_shim<'tcx>(
     tcx: TyCtxt<'tcx>,
@@ -44,8 +58,16 @@ pub(super) fn build_durable_shim<'tcx>(
 ) -> Body<'tcx> {
     let builder = DurableShimBuilder::new(tcx, def_id, self_ty);
     match tcx.as_lang_item(def_id) {
-        Some(LangItem::DurableSave) => builder.build_save(),
-        Some(LangItem::DurableRestore) => builder.build_restore(),
+        Some(LangItem::DurableSave | LangItem::DurablePinnedSave) => builder.build_save(),
+        Some(LangItem::DurableRestore | LangItem::DurablePinnedRestore) => builder.build_restore(),
+        Some(LangItem::DurablePinnedAttach) => {
+            let mut body = builder.build_attach();
+            // References may point into boxes and behind other references.
+            Derefer.run_pass(tcx, &mut body);
+            ElaborateBoxDerefs.run_pass(tcx, &mut body);
+            EraseDerefTemps.run_pass(tcx, &mut body);
+            body
+        }
         _ => bug!("unknown `Durable` item: {def_id:?}"),
     }
 }
@@ -67,8 +89,18 @@ struct Variant<'tcx> {
     /// Drop flags with a known value.
     known_flags: Vec<(Place<'tcx>, bool)>,
     fields: Vec<Field<'tcx>>,
+    /// References that are restored by `attach`.
+    references: Vec<DurableReference<'tcx>>,
     /// Other drop flags, with the index of the field whose presence they follow.
     dependent_flags: Vec<(Place<'tcx>, usize)>,
+}
+
+/// The references that are saved by name. Their targets are only saved to detect changes of the
+/// function.
+fn named_references<'tcx>(
+    references: &[DurableReference<'tcx>],
+) -> impl Iterator<Item = (Symbol, Symbol)> {
+    references.iter().filter_map(|reference| Some((reference.name?, reference.path)))
 }
 
 struct DurableShimBuilder<'tcx> {
@@ -78,6 +110,7 @@ struct DurableShimBuilder<'tcx> {
     coroutine_def_id: DefId,
     args: CoroutineArgs<TyCtxt<'tcx>>,
     span: Span,
+    arg_count: usize,
     local_decls: IndexVec<Local, LocalDecl<'tcx>>,
     blocks: IndexVec<BasicBlock, BasicBlockData<'tcx>>,
 }
@@ -100,6 +133,7 @@ impl<'tcx> DurableShimBuilder<'tcx> {
             coroutine_def_id,
             args: args.as_coroutine(),
             span,
+            arg_count: sig.inputs().len(),
             local_decls: local_decls_for_sig(&sig, span),
             blocks: IndexVec::new(),
         }
@@ -107,10 +141,10 @@ impl<'tcx> DurableShimBuilder<'tcx> {
 
     fn into_mir(self) -> Body<'tcx> {
         let source = MirSource::from_shim(ty::ShimKind::Durable(self.def_id, self.self_ty));
-        new_body(source, self.blocks, self.local_decls, 2, self.span)
+        new_body(source, self.blocks, self.local_decls, self.arg_count, self.span)
     }
 
-    /// The coroutine. Both `&self` and `slot: *mut Self` are the first argument.
+    /// The coroutine. The first argument of all methods is a reference or a raw pointer to it.
     fn coroutine(&self) -> Place<'tcx> {
         self.tcx.mk_place_deref(Place::from(Local::arg(0)))
     }
@@ -158,15 +192,24 @@ impl<'tcx> DurableShimBuilder<'tcx> {
                 block =
                     self.call_fallible(block, func, args, result, UnwindAction::Continue, return_);
 
-                let erased = self.tcx.lifetimes.re_erased;
-                let field_ref = self.temp(Ty::new_imm_ref(self.tcx, erased, field.ty));
-                self.assign(block, field_ref, Rvalue::Ref(erased, BorrowKind::Shared, field.place));
+                let field_ptr = self.borrow_for_self(block, field);
                 let func = self.trait_fn(field.ty);
-                let args = vec![Operand::Move(field_ref), self.reborrow_stream(block)];
+                let args = vec![field_ptr, self.reborrow_stream(block)];
                 block =
                     self.call_fallible(block, func, args, result, UnwindAction::Continue, return_);
                 self.terminate(block, TerminatorKind::goto(next));
                 block = next;
+            }
+
+            for (name, path) in named_references(&variant.references) {
+                let func = self.lang_fn(LangItem::DurableSaveReference);
+                let args = vec![
+                    self.reborrow_stream(block),
+                    self.str_const(name.as_str()),
+                    self.str_const(path.as_str()),
+                ];
+                block =
+                    self.call_fallible(block, func, args, result, UnwindAction::Continue, return_);
             }
 
             let func = self.lang_fn(LangItem::DurableSaveEnd);
@@ -240,10 +283,9 @@ impl<'tcx> DurableShimBuilder<'tcx> {
                     block = self.call_fallible(block, func, args, result, unwind, on_error);
                 }
 
-                let field_ptr = self.temp(Ty::new_mut_ptr(self.tcx, field.ty));
-                self.assign(block, field_ptr, Rvalue::RawPtr(RawPtrKind::Mut, field.place));
+                let field_ptr = self.borrow_for_self(block, field);
                 let func = self.trait_fn(field.ty);
-                let args = vec![Operand::Move(field_ptr), self.reborrow_stream(block)];
+                let args = vec![field_ptr, self.reborrow_stream(block)];
                 block = self.call_fallible(block, func, args, result, unwind, on_error);
                 self.terminate(block, TerminatorKind::goto(next));
                 block = next;
@@ -254,6 +296,17 @@ impl<'tcx> DurableShimBuilder<'tcx> {
                     on_unwind,
                     UnwindAction::Terminate(UnwindTerminateReason::InCleanup),
                 );
+            }
+
+            for (name, path) in named_references(&variant.references) {
+                let func = self.lang_fn(LangItem::DurableRestoreReference);
+                let args = vec![
+                    self.reborrow_stream(block),
+                    self.str_const(name.as_str()),
+                    self.str_const(path.as_str()),
+                ];
+                let unwind = UnwindAction::Cleanup(on_unwind);
+                block = self.call_fallible(block, func, args, result, unwind, on_error);
             }
 
             let func = self.lang_fn(LangItem::DurableRestoreEnd);
@@ -277,7 +330,238 @@ impl<'tcx> DurableShimBuilder<'tcx> {
         self.into_mir()
     }
 
-    fn durable_layout(&self) -> &'tcx DurableLayout {
+    /// `attach(this) -> Result<(), Error>`
+    ///
+    /// Borrows everything again that the references in the coroutine point to, and does the same for
+    /// the futures that it awaits.
+    fn build_attach(mut self) -> Body<'tcx> {
+        let entry = self.block(false);
+        let return_ = self.block(false);
+        self.terminate(return_, TerminatorKind::Return);
+
+        let coroutine = self.coroutine();
+        let discr = self.temp(self.args.discr_ty(self.tcx));
+        self.assign(entry, discr, Rvalue::Discriminant(coroutine));
+
+        let mut targets = Vec::new();
+        for variant in self.variants() {
+            let mut block = self.block(false);
+            targets.push((variant.index.as_u32() as u128, block));
+            let variant_place = self.tcx.mk_place_downcast_unnamed(coroutine, variant.index);
+
+            let has_arguments = |field: &Field<'tcx>| {
+                variant.references.iter().any(|reference| {
+                    reference.argument.is_some()
+                        && self.base_place(variant_place, reference.base) == field.place
+                })
+            };
+            let (awaiting, others): (Vec<_>, Vec<_>) =
+                variant.fields.iter().copied().partition(has_arguments);
+            for field in others {
+                block = self.attach_field(block, field, return_);
+            }
+
+            let mut references = variant.references.iter().peekable();
+            while let Some(reference) = references.next() {
+                block = self.borrow_again(block, variant_place, reference);
+                // All arguments of a future are next to each other. Nothing may be borrowed from the
+                // future before it is complete.
+                if reference.argument.is_some()
+                    && references.peek().is_none_or(|next| next.base != reference.base)
+                {
+                    let place = self.base_place(variant_place, reference.base);
+                    let field = awaiting.iter().copied().find(|field| field.place == place);
+                    block = self.attach_field(block, field.unwrap(), return_);
+                }
+            }
+            self.return_ok(block);
+        }
+
+        // There are no references anymore.
+        let poisoned = self.block(false);
+        targets.push((CoroutineArgs::POISONED as u128, poisoned));
+        self.return_ok(poisoned);
+
+        let unreachable = self.block(false);
+        self.terminate(unreachable, TerminatorKind::Unreachable);
+        self.switch(entry, Operand::Move(discr), targets, unreachable);
+        self.into_mir()
+    }
+
+    /// Calls `attach` for a field, if it has a value.
+    fn attach_field(
+        &mut self,
+        block: BasicBlock,
+        field: Field<'tcx>,
+        on_error: BasicBlock,
+    ) -> BasicBlock {
+        let next = self.block(false);
+        let block = self.branch_on_drop_flag(block, field, next);
+        let field_ptr = self.borrow_for_self(block, field);
+        let func = self.trait_fn(field.ty);
+        let result = Place::return_place();
+        let unwind = UnwindAction::Continue;
+        let block = self.call_fallible(block, func, vec![field_ptr], result, unwind, on_error);
+        self.terminate(block, TerminatorKind::goto(next));
+        next
+    }
+
+    fn base_place(&self, variant_place: Place<'tcx>, base: DurableBase) -> Place<'tcx> {
+        let DurableBase::Field(field) = base else { bug!("{base:?} in a durable layout") };
+        let variant_ty = variant_place.ty(&self.local_decls, self.tcx);
+        let ty = PlaceTy::field_ty(self.tcx, variant_ty.ty, variant_ty.variant_index, field);
+        self.tcx.mk_place_field(variant_place, field, ty.skip_norm_wip())
+    }
+
+    /// The place of an argument of a coroutine.
+    fn argument_place(&self, coroutine: Place<'tcx>, index: FieldIdx) -> Place<'tcx> {
+        let tcx = self.tcx;
+        let ty = self.normalize(Unnormalized::new_wip(coroutine.ty(&self.local_decls, tcx).ty));
+        let ty::Coroutine(_, args) = ty.kind() else {
+            span_bug!(self.span, "`{ty}` has no arguments");
+        };
+        let ty = args.as_coroutine().upvar_tys()[index.as_usize()];
+        let unresumed = VariantIdx::new(CoroutineArgs::UNRESUMED);
+        tcx.mk_place_field(tcx.mk_place_downcast_unnamed(coroutine, unresumed), index, ty)
+    }
+
+    fn normalize<T: TypeFoldable<TyCtxt<'tcx>>>(&self, value: Unnormalized<'tcx, T>) -> T {
+        let typing_env = ty::TypingEnv::fully_monomorphized_no_rigid_aliases();
+        self.tcx.normalize_erasing_regions(typing_env, value)
+    }
+
+    /// Restores a reference.
+    fn borrow_again(
+        &mut self,
+        mut block: BasicBlock,
+        variant_place: Place<'tcx>,
+        reference: &DurableReference<'tcx>,
+    ) -> BasicBlock {
+        let tcx = self.tcx;
+        let erased = tcx.lifetimes.re_erased;
+        let typing_env = ty::TypingEnv::fully_monomorphized_no_rigid_aliases();
+
+        let mut destination = self.base_place(variant_place, reference.base);
+        if let Some(index) = reference.argument {
+            destination = self.argument_place(destination, index);
+        }
+
+        let origin = &reference.origin;
+        let mut place = match origin.root {
+            DurableRoot::Base(base) => self.base_place(variant_place, base),
+            DurableRoot::Argument(index) => self.argument_place(self.coroutine(), index),
+            DurableRoot::Const(const_) => {
+                // Constants of other bodies have to be evaluated here, because nothing else knows
+                // that they are required.
+                let const_ = match const_.eval(tcx, typing_env, self.span) {
+                    Ok(value) => Const::Val(value, const_.ty()),
+                    Err(_) => const_,
+                };
+                let temp = self.temp(const_.ty());
+                self.assign(block, temp, Rvalue::Use(self.constant(const_), WithRetag::Yes));
+                temp
+            }
+        };
+        let kind = match origin.kind {
+            DurableOriginKind::Borrow(kind) => kind,
+            DurableOriginKind::Copy => BorrowKind::Shared,
+        };
+        let mut variant = None;
+        for elem in &origin.projection {
+            let place_ty = PlaceTy {
+                ty: self.normalize(Unnormalized::new_wip(place.ty(&self.local_decls, tcx).ty)),
+                variant_index: variant.take(),
+            };
+            place = match *elem {
+                DurableElem::Deref => tcx.mk_place_deref(place),
+                DurableElem::Field(index) => {
+                    let ty = coroutine::field_ty(tcx, typing_env, place_ty, index);
+                    tcx.mk_place_field(place, index, ty)
+                }
+                DurableElem::Downcast(index) => {
+                    block = self.check_variant(block, place, place_ty.ty, index, reference);
+                    variant = Some(index);
+                    tcx.mk_place_downcast_unnamed(place, index)
+                }
+                DurableElem::Index(offset) => tcx.mk_place_elem(
+                    place,
+                    ProjectionElem::ConstantIndex {
+                        offset,
+                        min_length: offset + 1,
+                        from_end: false,
+                    },
+                ),
+                DurableElem::Unsize(ty) => {
+                    let mutability = kind.to_mutbl_lossy();
+                    let sized = self.temp(Ty::new_ref(tcx, erased, place_ty.ty, mutability));
+                    self.assign(block, sized, Rvalue::Ref(erased, kind, place));
+                    let unsized_ty = Ty::new_ref(tcx, erased, ty, mutability);
+                    let unsized_ = self.temp(unsized_ty);
+                    let cast = CastKind::PointerCoercion(
+                        PointerCoercion::Unsize,
+                        CoercionSource::Implicit,
+                    );
+                    self.assign(
+                        block,
+                        unsized_,
+                        Rvalue::Cast(cast, Operand::Move(sized), unsized_ty),
+                    );
+                    tcx.mk_place_deref(unsized_)
+                }
+            };
+        }
+
+        let rvalue = match origin.kind {
+            DurableOriginKind::Borrow(kind) => Rvalue::Ref(erased, kind, place),
+            DurableOriginKind::Copy => Rvalue::Use(Operand::Copy(place), WithRetag::Yes),
+        };
+        self.assign(block, destination, rvalue);
+        block
+    }
+
+    /// The reference is only valid if `place` is still the same variant of the enum `ty`. This cannot
+    /// be taken for granted: it may be outside of the future, or the function has been changed since.
+    fn check_variant(
+        &mut self,
+        block: BasicBlock,
+        place: Place<'tcx>,
+        ty: Ty<'tcx>,
+        variant: VariantIdx,
+        reference: &DurableReference<'tcx>,
+    ) -> BasicBlock {
+        let Some(expected) = ty.discriminant_for_variant(self.tcx, variant) else { return block };
+        let discr = self.temp(ty.discriminant_ty(self.tcx));
+        self.assign(block, discr, Rvalue::Discriminant(place));
+        let is_same = self.block(false);
+        let is_different = self.block(false);
+        self.switch(block, Operand::Move(discr), vec![(expected.val, is_same)], is_different);
+        let path = self.str_const(reference.path.as_str());
+        self.return_error(is_different, LangItem::DurableReferenceChanged, vec![path]);
+        is_same
+    }
+
+    /// A pointer to `field` that can be passed to a method of the trait: a reference for
+    /// `Durable::save`, and a raw pointer for all others.
+    fn borrow_for_self(&mut self, block: BasicBlock, field: Field<'tcx>) -> Operand<'tcx> {
+        let tcx = self.tcx;
+        let (ty, rvalue) = match self.local_decls[Local::arg(0)].ty.kind() {
+            ty::Ref(region, _, mutability) => {
+                assert!(mutability.is_not());
+                let rvalue = Rvalue::Ref(region, BorrowKind::Shared, field.place);
+                (Ty::new_imm_ref(tcx, region, field.ty), rvalue)
+            }
+            ty::RawPtr(_, mutability) => {
+                let rvalue = Rvalue::RawPtr(mutability.into(), field.place);
+                (Ty::new_ptr(tcx, field.ty, mutability), rvalue)
+            }
+            _ => span_bug!(self.span, "unexpected receiver of a durable method"),
+        };
+        let pointer = self.temp(ty);
+        self.assign(block, pointer, rvalue);
+        Operand::Move(pointer)
+    }
+
+    fn durable_layout(&self) -> &'tcx DurableLayout<'tcx> {
         let body = self.tcx.optimized_mir(self.coroutine_def_id);
         let Some(layout) = body.coroutine.as_ref().and_then(|info| info.durable_layout.as_ref())
         else {
@@ -294,19 +578,27 @@ impl<'tcx> DurableShimBuilder<'tcx> {
 
         let unresumed = VariantIdx::new(CoroutineArgs::UNRESUMED);
         let unresumed_place = tcx.mk_place_downcast_unnamed(coroutine, unresumed);
-        let upvars = self.args.upvar_tys().iter().zip_eq(&layout.upvar_names).enumerate().map(
-            |(index, (ty, &name))| Field {
+        // Whoever restores the future provides the references among its arguments.
+        let external_args = if tcx.coroutine_is_durable_pinned(self.coroutine_def_id) {
+            &tcx.durable_external_args(tcx.parent(self.coroutine_def_id))[..]
+        } else {
+            &[]
+        };
+        let upvars = self.args.upvar_tys().iter().zip_eq(&layout.upvar_names).enumerate();
+        let upvars = upvars
+            .filter(|&(index, _)| !external_args.get(index).copied().unwrap_or(false))
+            .map(|(index, (ty, &name))| Field {
                 place: tcx.mk_place_field(unresumed_place, FieldIdx::new(index), ty),
                 ty,
                 name,
                 drop_flag: None,
-            },
-        );
+            });
         let mut variants = vec![Variant {
             index: unresumed,
             name: layout.variant_names[unresumed],
             known_flags: Vec::new(),
             fields: upvars.collect(),
+            references: Vec::new(),
             dependent_flags: Vec::new(),
         }];
 
@@ -337,7 +629,7 @@ impl<'tcx> DurableShimBuilder<'tcx> {
                         dependent_flags.push((place, owner));
                         continue;
                     }
-                    DurableField::Uninit => continue,
+                    DurableField::Uninit | DurableField::Reference => continue,
                     DurableField::Init { name } => (name, None),
                     DurableField::InitIf { name, flag } => {
                         (name, Some(tcx.mk_place_field(variant_place, flag, tys[flag])))
@@ -351,9 +643,24 @@ impl<'tcx> DurableShimBuilder<'tcx> {
                 (place, owner.expect("drop flag of a field that is not saved"))
             });
             let dependent_flags = dependent_flags.collect();
-            variants.push(Variant { index, name, known_flags, fields, dependent_flags });
+            let references = ty::EarlyBinder::bind(tcx, layout.variant_references[index].clone())
+                .instantiate(tcx, self.coroutine_args());
+            let references = self.normalize(references);
+            variants.push(Variant {
+                index,
+                name,
+                known_flags,
+                fields,
+                references,
+                dependent_flags,
+            });
         }
         variants
+    }
+
+    fn coroutine_args(&self) -> ty::GenericArgs<'tcx> {
+        let ty::Coroutine(_, args) = self.self_ty.kind() else { unreachable!() };
+        args
     }
 
     /// The path of the function together with its generic arguments, unless the user gave it another
@@ -362,7 +669,8 @@ impl<'tcx> DurableShimBuilder<'tcx> {
         let tcx = self.tcx;
         let fn_def_id = tcx.parent(self.coroutine_def_id);
         let name = with_resolve_crate_name!(with_no_trimmed_paths!(with_no_visible_paths!({
-            let mut name = match find_attr!(tcx, fn_def_id, Durable(_, name) => *name).flatten() {
+            let mut name = match find_attr!(tcx, fn_def_id, Durable { name, .. } => *name).flatten()
+            {
                 Some(name) => name.to_string(),
                 None => tcx.def_path_str(fn_def_id),
             };

@@ -2214,6 +2214,26 @@ impl<'tcx> SelectionContext<'_, 'tcx> {
         }
     }
 
+    /// The types which have to be `DurablePinned` for a built-in `DurablePinned` or `DurableOwned` impl
+    /// to apply.
+    ///
+    /// NOTE: Keep this in sync with `instantiate_constituent_tys_for_durable_pinned_trait` in the new
+    /// solver.
+    fn durable_pinned_conditions(&mut self, self_ty: Ty<'tcx>) -> ty::Binder<'tcx, Vec<Ty<'tcx>>> {
+        match self_ty.kind() {
+            // This includes the upvars. Which of them have to be saved depends on their types in the
+            // generic signature, so it has to be decided before they are instantiated.
+            ty::Coroutine(def_id, args) => self
+                .tcx()
+                .coroutine_durable_types(def_id)
+                .instantiate(self.tcx(), args)
+                .skip_norm_wip()
+                .map_bound(|witness| witness.types.to_vec()),
+
+            _ => bug!("asked to assemble builtin `DurablePinned` of unexpected type: {self_ty:?}"),
+        }
+    }
+
     fn coroutine_is_gen(&mut self, self_ty: Ty<'tcx>) -> bool {
         matches!(self_ty.kind(), ty::Coroutine(did, ..)
             if self.tcx().coroutine_is_gen(did))

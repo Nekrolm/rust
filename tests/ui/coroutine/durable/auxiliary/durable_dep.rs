@@ -13,3 +13,9 @@ pub async fn twice<T: Durable + Clone>(value: T) -> (T, T) {
     yield_now().await;
     (first, value)
 }
+
+#[durable(pinned)]
+pub async fn len(text: &String) -> usize {
+    yield_now().await;
+    text.len()
+}

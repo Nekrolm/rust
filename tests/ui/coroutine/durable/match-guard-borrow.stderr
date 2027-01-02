@@ -18,6 +18,8 @@ LL | |         Some(text) if check(0).await && text.is_empty() => text,
 ...  |
 LL | | }
    | |_- within this `async` fn body
+   |
+   = help: a `#[durable(pinned)]` future can hold borrows, but it cannot be moved
 
 error: aborting due to 2 previous errors
 

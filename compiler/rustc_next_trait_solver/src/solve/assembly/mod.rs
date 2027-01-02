@@ -313,7 +313,9 @@ where
         goal: Goal<I, Self>,
     ) -> Result<Candidate<I>, NoSolutionOrRerunNonErased>;
 
-    /// The coroutine of a `#[durable] async fn` is `Durable` if everything that it stores is.
+    /// The coroutine of a `#[durable] async fn` is `Durable` if everything that it stores is. The same
+    /// goes for `#[durable(pinned)]` and `DurablePinned`, apart from references. It is also
+    /// `DurableOwned` if it has no references as arguments.
     ///
     /// These components are given by built-in rules from
     /// [`structural_traits::instantiate_constituent_tys_for_durable_trait`].
@@ -694,9 +696,11 @@ where
                     | SolverTraitLangItem::Clone
                     | SolverTraitLangItem::TrivialClone,
                 ) => G::consider_builtin_copy_clone_candidate(self, goal),
-                Some(SolverTraitLangItem::Durable) => {
-                    G::consider_builtin_durable_candidate(self, goal)
-                }
+                Some(
+                    SolverTraitLangItem::Durable
+                    | SolverTraitLangItem::DurableOwned
+                    | SolverTraitLangItem::DurablePinned,
+                ) => G::consider_builtin_durable_candidate(self, goal),
                 Some(SolverTraitLangItem::Fn) => {
                     G::consider_builtin_fn_trait_candidates(self, goal, ty::ClosureKind::Fn)
                 }

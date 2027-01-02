@@ -16,7 +16,7 @@ use rustc_middle::traits::{BuiltinImplSource, SignatureMismatchData};
 use rustc_middle::ty::{self, GenericArgs, SizedTraitKind, Ty, Unnormalized, Upcast};
 use rustc_next_trait_solver::solve::flatten_answer_tree;
 use rustc_span::def_id::DefId;
-use rustc_span::{bug, span_bug};
+use rustc_span::{DUMMY_SP, bug, span_bug};
 use thin_vec::thin_vec;
 use tracing::{debug, instrument};
 
@@ -234,6 +234,7 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
         let self_ty = self.infcx.shallow_resolve(
             self.infcx.enter_forall_and_leak_universe(obligation.predicate.self_ty()),
         );
+        let mut nested_trait_def = trait_def;
         let types = match tcx.as_lang_item(trait_def) {
             Some(LangItem::Sized) => self.sizedness_conditions(self_ty, SizedTraitKind::Sized),
             Some(LangItem::MetaSized) => {
@@ -246,6 +247,12 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
                 self.copy_clone_conditions(self_ty)
             }
             Some(LangItem::Durable) => self.durable_conditions(self_ty),
+            Some(LangItem::DurablePinned | LangItem::DurableOwned) => {
+                // It does not matter if the futures in this one are `DurableOwned`: the coroutine
+                // knows which references they need.
+                nested_trait_def = tcx.require_lang_item(LangItem::DurablePinned, DUMMY_SP);
+                self.durable_pinned_conditions(self_ty)
+            }
             Some(LangItem::FusedIterator) => {
                 if self.coroutine_is_gen(self_ty) {
                     ty::Binder::dummy(vec![])
@@ -276,7 +283,7 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
             obligation.param_env,
             cause,
             obligation.recursion_depth + 1,
-            trait_def,
+            nested_trait_def,
             types,
         )
     }

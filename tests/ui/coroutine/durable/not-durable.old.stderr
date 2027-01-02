@@ -62,7 +62,7 @@ LL | | }
    | |_- within this `{async fn body of reference()}`
    |
 help: the trait `durable_rt::Durable` is implemented for `String`
-  --> $DIR/auxiliary/durable_rt.rs:172:1
+  --> $DIR/auxiliary/durable_rt.rs:232:1
    |
 LL | unsafe impl Durable for String {
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -136,7 +136,7 @@ LL | | }
    | |_- within this `{async fn body of address_of_static()}`
    |
 help: the trait `durable_rt::Durable` is implemented for `u32`
-  --> $DIR/auxiliary/durable_rt.rs:143:9
+  --> $DIR/auxiliary/durable_rt.rs:203:9
    |
 LL |         unsafe impl Durable for $ty {
    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^

@@ -10,7 +10,7 @@ use rustc_macros::{StableHash, TyDecodable, TyEncodable, TypeFoldable, TypeVisit
 use rustc_span::def_id::DefId;
 use rustc_span::{Span, Symbol};
 
-use super::{ConstValue, Local, SourceInfo};
+use super::{BorrowKind, Const, ConstValue, Local, SourceInfo};
 use crate::ty::{self, CoroutineArgsExt, Ty};
 
 rustc_index::newtype_index! {
@@ -28,6 +28,10 @@ pub struct CoroutineSavedTy<'tcx> {
     pub source_info: SourceInfo,
     /// Whether the local should be ignored for trait bound computations.
     pub ignore_for_traits: bool,
+    /// Whether the coroutine is the one of a `#[durable(pinned)] async fn`, and there is no need to
+    /// save the local: it only holds references that are going to be restored by borrowing again, or
+    /// nothing uses it anymore.
+    pub ignore_for_durable: bool,
     /// The name for debuginfo.
     pub debuginfo_name: Option<Symbol>,
 }
@@ -65,11 +69,16 @@ pub struct CoroutineLayout<'tcx> {
 /// The layout alone is not enough to save a coroutine: a local that is stored in a variant may have
 /// been moved out of already.
 #[derive(Clone, Debug, PartialEq, Eq, TyEncodable, TyDecodable, StableHash)]
-pub struct DurableLayout {
+#[derive(TypeFoldable, TypeVisitable)]
+pub struct DurableLayout<'tcx> {
     /// Parallel to `CoroutineLayout::variant_fields`. Upvars are not part of this: an `async fn`
     /// moves all of them into locals before its first suspension point, so they only hold a value
     /// in the unresumed state.
     pub variant_fields: IndexVec<VariantIdx, IndexVec<FieldIdx, DurableField>>,
+
+    /// The references in each variant, for coroutines of `#[durable(pinned)] async fn`. They have to
+    /// be restored in this order.
+    pub variant_references: IndexVec<VariantIdx, Vec<DurableReference<'tcx>>>,
 
     /// The names of the states. Apart from the reserved variants these are suspension points.
     pub variant_names: IndexVec<VariantIdx, Symbol>,
@@ -79,6 +88,8 @@ pub struct DurableLayout {
 
     /// Hash of the source of the function. It is the same for all platforms, build options and
     /// compilers.
+    #[type_foldable(identity)]
+    #[type_visitable(ignore)]
     pub source_hash: [u64; 2],
 }
 
@@ -99,6 +110,78 @@ pub enum DurableField {
     /// The field never holds a value. It is only stored because of drops that are not going to
     /// happen, because the local has been moved.
     Uninit,
+
+    /// The field holds a reference, or a value that consists of references. How to restore it is
+    /// described by a [`DurableReference`].
+    Reference,
+}
+
+/// A reference that is alive while a durable coroutine is suspended. It is not saved. Instead, the
+/// same place is borrowed again once all values are at their final address.
+#[derive(Clone, Debug, PartialEq, Eq, TyEncodable, TyDecodable, StableHash)]
+#[derive(TypeFoldable, TypeVisitable)]
+pub struct DurableReference<'tcx> {
+    /// Where the reference is stored.
+    pub base: DurableBase,
+    /// If this is set, then `base` is the future of a durable function, and the reference is this
+    /// argument of it.
+    pub argument: Option<FieldIdx>,
+
+    /// The name of the variable, unless it is a temporary.
+    pub name: Option<Symbol>,
+    /// A description of the place, for snapshots and errors.
+    pub path: Symbol,
+
+    pub origin: DurableOrigin<'tcx>,
+}
+
+/// Where a reference in a durable coroutine points to.
+#[derive(Clone, Debug, PartialEq, Eq, TyEncodable, TyDecodable, StableHash)]
+#[derive(TypeFoldable, TypeVisitable)]
+pub struct DurableOrigin<'tcx> {
+    pub root: DurableRoot<'tcx>,
+    pub projection: Vec<DurableElem<'tcx>>,
+    pub kind: DurableOriginKind,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, TyEncodable, TyDecodable, StableHash)]
+pub enum DurableOriginKind {
+    /// The value is a borrow of the place.
+    Borrow(BorrowKind),
+    /// The value is a copy of what is stored in the place.
+    Copy,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, TyEncodable, TyDecodable, StableHash)]
+#[derive(TypeFoldable, TypeVisitable)]
+pub enum DurableRoot<'tcx> {
+    Base(DurableBase),
+    /// An argument of the function, which is an upvar of the coroutine.
+    Argument(FieldIdx),
+    Const(Const<'tcx>),
+}
+
+/// Something that the coroutine stores.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, TyEncodable, TyDecodable, StableHash)]
+pub enum DurableBase {
+    /// Only before the state transform.
+    Local(Local),
+    /// A field of the variant. Only after the state transform.
+    Field(FieldIdx),
+}
+
+/// Like `PlaceElem`, but without types that can be computed.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, TyEncodable, TyDecodable, StableHash)]
+#[derive(TypeFoldable, TypeVisitable)]
+pub enum DurableElem<'tcx> {
+    Deref,
+    Field(FieldIdx),
+    Downcast(VariantIdx),
+    /// An element of an array.
+    Index(u64),
+    /// Not a projection of places, but of references to them: an unsizing coercion to a reference to
+    /// this type.
+    Unsize(Ty<'tcx>),
 }
 
 /// The value of a drop flag while the coroutine is suspended.
@@ -114,22 +197,27 @@ pub enum DurableDropFlag {
 /// It is known to drop elaboration, and consumed by the state transform to build a
 /// [`DurableLayout`].
 #[derive(Clone, Debug, TyEncodable, TyDecodable, StableHash)]
-pub struct DurableInitState {
+#[derive(TypeFoldable, TypeVisitable)]
+pub struct DurableInitState<'tcx> {
     /// One element for each suspending block, in the order of blocks. Passes between drop
     /// elaboration and the state transform may remove blocks and so change their indices, but they
     /// keep their order.
-    pub suspension_points: Vec<DurableSuspensionPoint>,
+    pub suspension_points: Vec<DurableSuspensionPoint<'tcx>>,
 
     /// All drop flags, together with the local that they or one of its parts belong to.
     pub drop_flags: Vec<(Local, Local)>,
 }
 
 #[derive(Clone, Debug, TyEncodable, TyDecodable, StableHash)]
-pub struct DurableSuspensionPoint {
+#[derive(TypeFoldable, TypeVisitable)]
+pub struct DurableSuspensionPoint<'tcx> {
     pub source_info: SourceInfo,
 
     /// The states of all locals that existed before drop elaboration.
     pub locals: IndexVec<Local, DurableLocal>,
+
+    /// The references that are alive. See [`DurableLayout::variant_references`].
+    pub references: Vec<DurableReference<'tcx>>,
 }
 
 /// State of a local at a suspension point.
@@ -144,6 +232,8 @@ pub enum DurableLocal {
     },
     /// Some parts of the local may have been moved out of, but not all of them.
     PartiallyInit,
+    /// See [`DurableField::Reference`].
+    Reference,
 }
 
 impl Debug for CoroutineLayout<'_> {

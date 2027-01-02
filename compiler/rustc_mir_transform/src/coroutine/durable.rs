@@ -13,6 +13,7 @@
 use itertools::Itertools;
 use rustc_abi::{FieldIdx, VariantIdx};
 use rustc_data_structures::fx::{FxIndexMap, FxIndexSet};
+use rustc_errors::ErrorGuaranteed;
 use rustc_index::IndexVec;
 use rustc_index::bit_set::{BitMatrix, DenseBitSet, MixedBitSet};
 use rustc_middle::mir::interpret::Scalar;
@@ -24,15 +25,19 @@ use rustc_mir_dataflow::move_paths::{LookupResult, MoveData, MovePathIndex};
 use rustc_mir_dataflow::{
     Analysis, MaybeReachable, ResultsCursor, move_path_children_matching, on_all_children_bits,
 };
-use rustc_span::{Symbol, span_bug, sym};
+use rustc_span::{Span, Symbol, span_bug, sym};
+use rustc_trait_selection::infer::{InferCtxtExt as _, TyCtxtInferExt as _};
 use tracing::instrument;
 
 use crate::diagnostics;
 use crate::patch::MirPatch;
 
 mod names;
+mod origins;
 
 use names::Names;
+pub(crate) use origins::field_ty;
+use origins::{SuspendedLocals, suspended_locals};
 
 /// Computes which locals are initialized at the suspension points of `body`, if it is the body of a
 /// durable coroutine. This has to run on the MIR before drop elaboration. See
@@ -41,9 +46,16 @@ use names::Names;
 pub(crate) fn compute_durable_init_state<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &mut Body<'tcx>,
-) -> Option<DurableInitState> {
+) -> Option<DurableInitState<'tcx>> {
     if body.coroutine.is_none() || !tcx.coroutine_is_durable(body.source.def_id()) {
         return None;
+    }
+
+    let is_pinned = tcx.coroutine_is_durable_pinned(body.source.def_id());
+    let mut suspended = FxIndexMap::default();
+    if is_pinned {
+        keep_reference_arguments(tcx, body);
+        suspended = suspended_locals(tcx, body);
     }
 
     // Drop elaboration does not care about types without drop glue. However, parts of them may have
@@ -55,11 +67,25 @@ pub(crate) fn compute_durable_init_state<'tcx>(
     let mut guards: FxIndexMap<Local, Guard> = FxIndexMap::default();
     let mut drop_flags = Vec::new();
     let mut new_locals = body.local_decls.len()..;
+    let mut tainted = None;
+    let mut reported = FxIndexSet::default();
     for (block, data) in body.basic_blocks.iter_enumerated() {
         let TerminatorKind::Yield { .. } = data.terminator.kind else { continue };
 
         analysis.seek_before_terminator(block);
+        let suspended = suspended.swap_remove(&block);
         let locals = body.local_decls.indices().map(|local| {
+            if let Some(suspended) = &suspended {
+                // Memory for borrowed locals is reserved as long as they exist, but there is nothing
+                // to save once neither the local nor a reference to it is used anymore.
+                if !suspended.needed.contains(local) {
+                    return DurableLocal::Uninit;
+                }
+                if suspended.references.contains(local) {
+                    return DurableLocal::Reference;
+                }
+            }
+
             let intact = match analysis.local_state(block, local) {
                 LocalState::Init => return DurableLocal::Init,
                 LocalState::Uninit => return DurableLocal::Uninit,
@@ -85,10 +111,26 @@ pub(crate) fn compute_durable_init_state<'tcx>(
                 DurableLocal::Uninit
             }
         });
-        suspension_points.push(DurableSuspensionPoint {
-            source_info: data.terminator.source_info,
-            locals: locals.collect(),
-        });
+        let locals: IndexVec<Local, DurableLocal> = locals.collect();
+        let source_info = data.terminator.source_info;
+        let mut references = Vec::new();
+        if let Some(suspended) = suspended {
+            tainted = check_suspended_locals(
+                tcx,
+                body,
+                source_info.span,
+                &suspended,
+                &locals,
+                &mut reported,
+            )
+            .or(tainted);
+            references = suspended.origins;
+            // The coroutine may still have to drop a future that has been moved before.
+            references.retain(|reference| {
+                !matches!(reference.base, DurableBase::Local(base) if locals[base] == DurableLocal::Uninit)
+            });
+        }
+        suspension_points.push(DurableSuspensionPoint { source_info, locals, references });
     }
 
     let guards: Vec<_> = guards
@@ -99,7 +141,114 @@ pub(crate) fn compute_durable_init_state<'tcx>(
         })
         .collect();
     guard_moved_contents(tcx, body, guards);
+    body.tainted_by_errors = body.tainted_by_errors.or(tainted);
     Some(DurableInitState { suspension_points, drop_flags })
+}
+
+/// The references among the arguments of a pinned coroutine are needed whenever its references are
+/// restored. This is not only done after the coroutine has been restored, but also after it has been
+/// saved, in any state. So they have to stay where they are, as upvars, even though the desugaring of
+/// `async fn` moves all arguments into locals. This turns these moves into reborrows.
+fn keep_reference_arguments<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
+    let external_args = tcx.durable_external_args(tcx.parent(body.source.def_id()));
+    let local_decls = &body.local_decls;
+    for data in body.basic_blocks.as_mut_preserves_cfg() {
+        for statement in &mut data.statements {
+            if let StatementKind::Assign((_, rvalue)) = &mut statement.kind
+                && let Rvalue::Use(Operand::Move(place), _) = *rvalue
+                && place.local == ty::CAPTURE_STRUCT_LOCAL
+                && let [ProjectionElem::Field(index, ty)] = place.projection[..]
+                && external_args[index.as_usize()]
+            {
+                *rvalue = match ty.kind() {
+                    ty::Ref(region, _, ty::Mutability::Mut) => {
+                        let kind = BorrowKind::Mut { kind: MutBorrowKind::Default };
+                        Rvalue::Ref(region, kind, tcx.mk_place_deref(place))
+                    }
+                    _ => Rvalue::Use(Operand::Copy(place), WithRetag::Yes),
+                };
+            }
+        }
+        if let TerminatorKind::Call { args, .. } = &data.terminator.kind {
+            for arg in args {
+                if let Operand::Move(place) = arg.node
+                    && place.local == ty::CAPTURE_STRUCT_LOCAL
+                {
+                    span_bug!(
+                        local_decls[place.local].source_info.span,
+                        "argument moved by a call"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Reports an error for each local that is stored at a suspension point, but cannot be restored. What
+/// is an error because of its type alone has already been found by the trait system.
+fn check_suspended_locals<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    suspension_span: Span,
+    suspended: &SuspendedLocals<'tcx>,
+    locals: &IndexVec<Local, DurableLocal>,
+    reported: &mut FxIndexSet<Local>,
+) -> Option<ErrorGuaranteed> {
+    let mut guar = None;
+
+    for reference in &suspended.origins {
+        // A future that has been moved does not need its arguments.
+        if let DurableBase::Local(base) = reference.base
+            && locals[base] != DurableLocal::Uninit
+            && let DurableRoot::Base(DurableBase::Local(root)) = reference.origin.root
+            && !matches!(locals[root], DurableLocal::Init | DurableLocal::Reference)
+            && reported.insert(root)
+        {
+            let span = body.local_decls[root].source_info.span;
+            let path = reference.path;
+            let error = diagnostics::DurableReferenceToMoved { span, suspension_span, path };
+            guar = Some(tcx.dcx().emit_err(error));
+        }
+    }
+
+    let (Some(pinned_trait), Some(owned_trait)) =
+        (tcx.lang_items().durable_pinned_trait(), tcx.lang_items().durable_owned_trait())
+    else {
+        // There is nothing that could save this future.
+        return guar;
+    };
+    let (infcx, param_env) = tcx.infer_ctxt().build_with_typing_env(body.typing_env(tcx));
+    let implements = |trait_def_id, ty| {
+        infcx.type_implements_trait(trait_def_id, [ty], param_env).must_apply_modulo_regions()
+    };
+    for local in suspended.needed.iter() {
+        if suspended.references.contains(local)
+            || suspended.futures.contains(local)
+            || locals[local] == DurableLocal::Uninit
+        {
+            continue;
+        }
+        let LocalDecl { ty, source_info, .. } = body.local_decls[local];
+        if implements(owned_trait, ty) || !reported.insert(local) {
+            continue;
+        }
+
+        let span = source_info.span;
+        guar = Some(if let Some(unknown) = suspended.unknown.get(&local) {
+            let reason = unknown.reason;
+            tcx.dcx().emit_err(diagnostics::DurableUnknownOrigin {
+                span,
+                suspension_span,
+                ty,
+                reason,
+            })
+        } else if implements(pinned_trait, ty) {
+            tcx.dcx().emit_err(diagnostics::DurableNotOwned { span, suspension_span, ty })
+        } else {
+            tcx.dcx().span_delayed_bug(span, format!("`{ty}` is not `DurablePinned`"))
+        });
+    }
+    guar
 }
 
 /// What is known about a local at a suspension point.
@@ -616,7 +765,7 @@ fn is_used_after(body: &Body<'_>, block: BasicBlock, local: Local) -> bool {
 
 /// Adds the drop flags that were created by drop elaboration to `state`.
 pub(crate) fn record_drop_flags<'tcx>(
-    state: &mut DurableInitState,
+    state: &mut DurableInitState<'tcx>,
     move_data: &MoveData<'tcx>,
     drop_flags: &IndexVec<MovePathIndex, Option<Local>>,
 ) {
@@ -693,6 +842,43 @@ pub(super) fn ignore_moved_locals<'tcx>(
     }
 }
 
+/// Does the same as [`ignore_moved_locals`] for a pinned coroutine, but only for the `DurablePinned`
+/// trait. Other traits have to take into account everything that may be reachable, including
+/// references.
+pub(super) fn ignore_references<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    remap: &IndexVec<Local, Option<(Ty<'tcx>, VariantIdx, FieldIdx)>>,
+    layout: &mut CoroutineLayout<'tcx>,
+) {
+    let move_data = MoveData::gather_moves(body, tcx, |_| true);
+    let mut analysis = InitAnalysis::new(tcx, body, &move_data);
+
+    let saved_locals = saved_locals(remap, layout);
+    let mut is_value = DenseBitSet::new_empty(layout.field_tys.len());
+    for (block, suspended) in suspended_locals(tcx, body) {
+        analysis.seek_before_terminator(block);
+        for (field, local) in saved_locals.iter_enumerated() {
+            let local = local.unwrap();
+            // There will be an error if the origin is unknown, unless the value can be saved.
+            if suspended.needed.contains(local)
+                && !suspended.references.contains(local)
+                && !suspended.unknown.contains_key(&local)
+                && !matches!(
+                    analysis.local_state(block, local),
+                    LocalState::Uninit | LocalState::Emptied
+                )
+            {
+                is_value.insert(field);
+            }
+        }
+    }
+
+    for (field, decl) in layout.field_tys.iter_enumerated_mut() {
+        decl.ignore_for_durable = !is_value.contains(field);
+    }
+}
+
 /// Builds the [`DurableLayout`] of a durable coroutine. This has to run before the locals of `body`
 /// are replaced with fields of the coroutine.
 ///
@@ -703,7 +889,7 @@ pub(super) fn build_durable_layout<'tcx>(
     body: &mut Body<'tcx>,
     remap: &IndexVec<Local, Option<(Ty<'tcx>, VariantIdx, FieldIdx)>>,
     layout: &CoroutineLayout<'tcx>,
-) -> Option<DurableLayout> {
+) -> Option<DurableLayout<'tcx>> {
     let init_state = body.coroutine.as_mut().unwrap().durable_init_state.take()?;
 
     if let Some(guar) = body.tainted_by_errors {
@@ -737,6 +923,8 @@ pub(super) fn build_durable_layout<'tcx>(
 
     let mut variant_fields: IndexVec<VariantIdx, IndexVec<FieldIdx, DurableField>> =
         IndexVec::from_elem_n(IndexVec::new(), CoroutineArgs::RESERVED_VARIANTS);
+    let mut variant_references: IndexVec<VariantIdx, Vec<DurableReference<'tcx>>> =
+        IndexVec::from_elem_n(Vec::new(), CoroutineArgs::RESERVED_VARIANTS);
 
     let names = Names::new(tcx, body.source.def_id().expect_local());
     let yield_spans: Vec<_> = suspending_blocks.iter().map(|(_, info)| info.span).collect();
@@ -772,7 +960,28 @@ pub(super) fn build_durable_layout<'tcx>(
             .map(|&saved_local| local_of_field(saved_local))
             .filter(|local| has_name(*local))
             .collect();
-        let mut local_names = names.locals(body, &named_locals).into_iter();
+        let local_names = names.locals(body, &named_locals);
+
+        let field_of_base = |base: DurableBase| match base {
+            DurableBase::Local(local) => match field_of_local(local) {
+                Some(field) => DurableBase::Field(field),
+                None => span_bug!(source_info.span, "{local:?} is not stored at {block:?}"),
+            },
+            DurableBase::Field(_) => unreachable!(),
+        };
+        let references = suspension_point.references.iter().cloned().map(|mut reference| {
+            if let DurableBase::Local(local) = reference.base {
+                let index = named_locals.iter().position(|&other| other == local);
+                reference.name = reference.name.and(index.map(|index| local_names[index]));
+            }
+            reference.base = field_of_base(reference.base);
+            if let DurableRoot::Base(base) = &mut reference.origin.root {
+                *base = field_of_base(*base);
+            }
+            reference
+        });
+        variant_references.push(references.collect());
+        let mut local_names = local_names.iter().copied();
 
         let fields = layout.variant_fields[variant].iter().map(|&saved_local| {
             let local: Local = local_of_field(saved_local);
@@ -781,7 +990,11 @@ pub(super) fn build_durable_layout<'tcx>(
                 return DurableField::DropFlag(match states.get(owner) {
                     Some(DurableLocal::Init) => DurableDropFlag::Known(true),
                     // For partial moves there is going to be an error.
-                    Some(DurableLocal::Uninit | DurableLocal::PartiallyInit) => {
+                    Some(
+                        DurableLocal::Uninit
+                        | DurableLocal::PartiallyInit
+                        | DurableLocal::Reference,
+                    ) => {
                         DurableDropFlag::Known(false)
                     }
                     // Without the owner there would be nothing to drop.
@@ -800,6 +1013,10 @@ pub(super) fn build_durable_layout<'tcx>(
                 // If these have been moved then there still may be a drop for paths where they were
                 // not. Liveness does not know that its drop flag is never set.
                 Some(DurableLocal::Uninit) => DurableField::Uninit,
+                Some(DurableLocal::Reference) => {
+                    name();
+                    DurableField::Reference
+                }
                 Some(DurableLocal::MaybeInit { drop_flag: Some(flag) }) => {
                     let Some(flag) = field_of_local(*flag) else {
                         span_bug!(span, "drop flag of {local:?} is not stored at {block:?}");
@@ -829,6 +1046,7 @@ pub(super) fn build_durable_layout<'tcx>(
     let hash = names.source_hash();
     Some(DurableLayout {
         variant_fields,
+        variant_references,
         variant_names,
         upvar_names: names::unique_names(upvar_names.iter().map(Symbol::to_string).collect()),
         source_hash: [hash as u64, (hash >> 64) as u64],
@@ -858,6 +1076,7 @@ pub(super) fn move_upvars_to_unresumed<'tcx>(
             ty,
             source_info,
             ignore_for_traits: false,
+            ignore_for_durable: false,
             // There are no names if the body has type errors.
             debuginfo_name: names.get(FieldIdx::from_usize(index)).copied(),
         })

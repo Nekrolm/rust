@@ -1,0 +1,11 @@
+error: `#[durable(pinned)]` future cannot hold a reference to a value that is partially moved
+  --> $DIR/pinned-partial-move.rs:12:18
+   |
+LL | async fn partial(pair: (u32, String)) -> u32 {
+   |                  ^^^^ parts of this value may be moved when the future is suspended
+...
+LL |     yield_now().await;
+   |                 ----- the future is suspended here, with a reference to `pair.0`
+
+error: aborting due to 1 previous error
+

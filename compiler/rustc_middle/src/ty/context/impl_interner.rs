@@ -391,6 +391,17 @@ impl<'tcx> Interner for TyCtxt<'tcx> {
         self.coroutine_is_durable(def_id)
     }
 
+    fn coroutine_durable_types(
+        self,
+        def_id: DefId,
+    ) -> ty::EarlyBinder<'tcx, ty::Binder<'tcx, ty::CoroutineWitnessTypes<TyCtxt<'tcx>>>> {
+        self.coroutine_durable_types(def_id)
+    }
+
+    fn durable_coroutine_is_owned(self, def_id: DefId) -> bool {
+        !self.durable_external_args(self.parent(def_id)).contains(&true)
+    }
+
     fn coroutine_for_closure(self, def_id: DefId) -> DefId {
         self.coroutine_for_closure(def_id)
     }
@@ -882,6 +893,8 @@ bidirectional_lang_item_map! {
     DiscriminantKind,
     Drop,
     Durable,
+    DurableOwned,
+    DurablePinned,
     Eq,
     Field,
     Fn,

@@ -274,15 +274,25 @@ language_item_table! {
     Durable,                 sym::durable,             durable_trait,              Target::Trait,          GenericRequirement::Exact(0);
     DurableSave,             sym::durable_save,        durable_save_fn,            Target::Method(MethodKind::Trait { body: false }), GenericRequirement::None;
     DurableRestore,          sym::durable_restore,     durable_restore_fn,         Target::Method(MethodKind::Trait { body: false }), GenericRequirement::None;
+    /// Implemented by the compiler for the futures of `#[durable(pinned)] async fn`, which may contain
+    /// references. The second one is for those that do not depend on references from outside.
+    DurablePinned,           sym::durable_pinned,      durable_pinned_trait,       Target::Trait,          GenericRequirement::Exact(0);
+    DurableOwned,            sym::durable_owned,       durable_owned_trait,        Target::Trait,          GenericRequirement::Exact(0);
+    DurablePinnedSave,       sym::durable_pinned_save, durable_pinned_save_fn,     Target::Method(MethodKind::Trait { body: false }), GenericRequirement::None;
+    DurablePinnedRestore,    sym::durable_pinned_restore, durable_pinned_restore_fn, Target::Method(MethodKind::Trait { body: false }), GenericRequirement::None;
+    DurablePinnedAttach,     sym::durable_pinned_attach, durable_pinned_attach_fn, Target::Method(MethodKind::Trait { body: false }), GenericRequirement::None;
     DurableSaveHeader,            sym::durable_save_header,            durable_save_header_fn,             Target::Fn,             GenericRequirement::None;
     DurableSaveField,             sym::durable_save_field,             durable_save_field_fn,              Target::Fn,             GenericRequirement::None;
     DurableSaveMoved,             sym::durable_save_moved,             durable_save_moved_fn,              Target::Fn,             GenericRequirement::None;
+    DurableSaveReference,         sym::durable_save_reference,         durable_save_reference_fn,          Target::Fn,             GenericRequirement::None;
     DurableSaveEnd,               sym::durable_save_end,               durable_save_end_fn,                Target::Fn,             GenericRequirement::None;
     DurablePanicked,              sym::durable_panicked,               durable_panicked_fn,                Target::Fn,             GenericRequirement::None;
     DurableRestoreHeader,         sym::durable_restore_header,         durable_restore_header_fn,          Target::Fn,             GenericRequirement::None;
     DurableRestoreState,          sym::durable_restore_state,          durable_restore_state_fn,           Target::Fn,             GenericRequirement::None;
     DurableRestoreField,          sym::durable_restore_field,          durable_restore_field_fn,           Target::Fn,             GenericRequirement::None;
     DurableRestoreOptionalField,  sym::durable_restore_optional_field, durable_restore_optional_field_fn,  Target::Fn,             GenericRequirement::None;
+    DurableRestoreReference,      sym::durable_restore_reference,      durable_restore_reference_fn,       Target::Fn,             GenericRequirement::None;
+    DurableReferenceChanged,      sym::durable_reference_changed,      durable_reference_changed_fn,       Target::Fn,             GenericRequirement::None;
     DurableRestoreEnd,            sym::durable_restore_end,            durable_restore_end_fn,             Target::Fn,             GenericRequirement::None;
     DurableUnknownState,          sym::durable_unknown_state,          durable_unknown_state_fn,           Target::Fn,             GenericRequirement::None;
 

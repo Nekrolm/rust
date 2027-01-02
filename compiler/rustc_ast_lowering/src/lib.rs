@@ -39,6 +39,7 @@
 // tidy-alphabetical-end
 
 use std::mem;
+use std::ops::ControlFlow;
 use std::sync::{Arc, LazyLock};
 
 use rustc_ast::mut_visit::{self, MutVisitor};
@@ -2094,7 +2095,7 @@ impl<'hir> LoweringContext<'_, 'hir> {
         let output = match coro {
             Some(coro) => {
                 let fn_def_id = self.curr_owner.owner.def_id;
-                self.lower_coroutine_fn_ret_ty(&decl.output, fn_def_id, coro, kind)
+                self.lower_coroutine_fn_ret_ty(decl, fn_def_id, coro, kind)
             }
             None => match &decl.output {
                 FnRetTy::Ty(ty) => {
@@ -2173,17 +2174,18 @@ impl<'hir> LoweringContext<'_, 'hir> {
     //
     //     type OpaqueTy<generics_from_parent_fn> = impl Future<Output = T>;
     //
-    // `output`: unlowered output type (`T` in `-> T`)
+    // `decl`: unlowered signature, with the output type (`T` in `-> T`)
     // `fn_node_id`: `NodeId` of the parent function (used to create child impl trait definition)
     // `opaque_ty_node_id`: `NodeId` of the opaque `impl Trait` type that should be created
     #[instrument(level = "debug", skip(self))]
     fn lower_coroutine_fn_ret_ty(
         &mut self,
-        output: &FnRetTy,
+        decl: &FnDecl,
         fn_def_id: LocalDefId,
         coro: CoroutineMarker,
         fn_kind: FnDeclKind,
     ) -> hir::FnRetTy<'hir> {
+        let output = &decl.output;
         let span = self.lower_span(output.span());
 
         let (opaque_ty_node_id, allowed_features) = match coro.kind {
@@ -2219,13 +2221,11 @@ impl<'hir> LoweringContext<'_, 'hir> {
                         },
                     },
                 );
-                if coro.kind == CoroutineKind::Async
-                    && let Some(durable_bound) = this.lower_durable_bound(opaque_ty_span)
-                {
-                    arena_vec![this; bound, durable_bound]
-                } else {
-                    arena_vec![this; bound]
-                }
+                let durable_bounds = match coro.kind {
+                    CoroutineKind::Async => this.lower_durable_bounds(decl, opaque_ty_span),
+                    CoroutineKind::Gen | CoroutineKind::AsyncGen => Vec::new(),
+                };
+                this.arena.alloc_from_iter(std::iter::once(bound).chain(durable_bounds))
             },
         );
 
@@ -2233,29 +2233,82 @@ impl<'hir> LoweringContext<'_, 'hir> {
         hir::FnRetTy::Return(self.arena.alloc(opaque_ty))
     }
 
-    /// The `Durable` bound of the future that a `#[durable] async fn` returns.
+    /// The bounds of the future that a `#[durable] async fn` returns: `Durable`, or `DurablePinned` and
+    /// possibly `DurableOwned` if it is `pinned`.
     ///
-    /// `Durable` is not an auto trait, so it does not leak through the opaque type and callers can
-    /// only rely on it if it is an explicit bound. This makes `#[durable]` a promise which is
-    /// checked where the function is defined.
+    /// These are not auto traits, so they do not leak through the opaque type and callers can only
+    /// rely on them if they are explicit bounds. This makes `#[durable]` a promise which is checked
+    /// where the function is defined.
     ///
-    /// The crate that defines the lang trait is an ordinary library. There is no bound if it is not
+    /// The crate that defines the lang traits is an ordinary library. There is no bound if it is not
     /// linked, as nothing could make use of it then.
-    fn lower_durable_bound(&mut self, span: Span) -> Option<hir::GenericBound<'hir>> {
-        let fn_attrs = self.curr_owner.attrs.get(&hir::ItemLocalId::ZERO).copied()?;
-        if !find_attr!(fn_attrs, Durable(..)) || self.tcx.lang_items().durable_trait().is_none() {
-            return None;
+    fn lower_durable_bounds(&mut self, decl: &FnDecl, span: Span) -> Vec<hir::GenericBound<'hir>> {
+        let Some(&fn_attrs) = self.curr_owner.attrs.get(&hir::ItemLocalId::ZERO) else {
+            return Vec::new();
+        };
+        let traits = match find_attr!(fn_attrs, Durable { pinned, .. } => *pinned) {
+            None => &[][..],
+            Some(false) => &[LangItem::Durable],
+            Some(true) if self.may_have_reference_arguments(decl) => &[LangItem::DurablePinned],
+            Some(true) => &[LangItem::DurablePinned, LangItem::DurableOwned],
+        };
+        let traits = traits.iter().filter(|&&item| self.tcx.lang_items().get(item).is_some());
+        traits
+            .copied()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|item| {
+                hir::GenericBound::Trait(hir::PolyTraitRef {
+                    bound_generic_params: &[],
+                    modifiers: hir::TraitBoundModifiers::NONE,
+                    trait_ref: hir::TraitRef {
+                        path: self.make_lang_item_path(item, span, None),
+                        hir_ref_id: self.next_id(),
+                    },
+                    span,
+                })
+            })
+            .collect()
+    }
+
+    /// Whether the arguments of a function could contain references, as far as its signature tells.
+    fn may_have_reference_arguments(&self, decl: &FnDecl) -> bool {
+        struct ReferenceVisitor;
+
+        impl<'ast> Visitor<'ast> for ReferenceVisitor {
+            type Result = ControlFlow<()>;
+
+            fn visit_ty(&mut self, ty: &'ast Ty) -> ControlFlow<()> {
+                match &ty.kind {
+                    TyKind::Ref(..) | TyKind::PinnedRef(..) | TyKind::ImplicitSelf => {
+                        ControlFlow::Break(())
+                    }
+                    // `Self` may have lifetimes.
+                    TyKind::Path(_, path)
+                        if path
+                            .segments
+                            .first()
+                            .is_some_and(|segment| segment.ident.name == kw::SelfUpper) =>
+                    {
+                        ControlFlow::Break(())
+                    }
+                    _ => visit::walk_ty(self, ty),
+                }
+            }
+
+            fn visit_lifetime(
+                &mut self,
+                _: &'ast Lifetime,
+                _: visit::LifetimeCtxt,
+            ) -> ControlFlow<()> {
+                ControlFlow::Break(())
+            }
         }
 
-        Some(hir::GenericBound::Trait(hir::PolyTraitRef {
-            bound_generic_params: &[],
-            modifiers: hir::TraitBoundModifiers::NONE,
-            trait_ref: hir::TraitRef {
-                path: self.make_lang_item_path(LangItem::Durable, span, None),
-                hir_ref_id: self.next_id(),
-            },
-            span,
-        }))
+        // These are elided lifetimes, including those that are hidden in paths.
+        let owner = self.curr_owner.owner;
+        !owner.extra_lifetime_params(owner.id).is_empty()
+            || decl.inputs.iter().any(|param| ReferenceVisitor.visit_ty(&param.ty).is_break())
     }
 
     /// Transforms `-> T` into `Future<Output = T>`.

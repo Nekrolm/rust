@@ -17,6 +17,7 @@ pub enum Token {
     Header { function: String, source: u128, state: String },
     Field(String),
     Moved(String),
+    Reference { name: String, path: String },
     End,
     Int(u64),
     Str(String),
@@ -28,6 +29,7 @@ pub enum Error {
     SourceMismatch,
     UnknownState(String),
     MissingField(&'static str),
+    ReferenceChanged(String),
     Panicked,
     UnexpectedToken(Option<Token>),
     Custom(&'static str),
@@ -45,6 +47,7 @@ pub trait Source {
     /// Continues after the field with this name, if there is one.
     fn find(&mut self, name: &str) -> Result<bool, Error>;
     fn is_moved(&mut self, name: &str) -> Result<bool, Error>;
+    fn has_reference(&mut self, name: &str, path: &str) -> Result<bool, Error>;
     /// Continues after the end of the fields.
     fn leave(&mut self) -> Result<(), Error>;
 }
@@ -56,6 +59,63 @@ pub unsafe trait Durable: Sized {
 
     #[lang = "durable_restore"]
     unsafe fn restore(slot: *mut Self, src: &mut dyn Source) -> Result<(), Error>;
+}
+
+/// The future of a `#[durable(pinned)] async fn`, or anything else that can be stored in one.
+#[lang = "durable_pinned"]
+pub unsafe trait DurablePinned: Sized {
+    #[lang = "durable_pinned_save"]
+    unsafe fn save_pinned(this: *const Self, out: &mut dyn Sink) -> Result<(), Error>;
+
+    #[lang = "durable_pinned_restore"]
+    unsafe fn restore_pinned(slot: *mut Self, src: &mut dyn Source) -> Result<(), Error>;
+
+    /// Borrows everything again that references in this value point to.
+    #[lang = "durable_pinned_attach"]
+    unsafe fn attach(this: *mut Self) -> Result<(), Error>;
+}
+
+/// A `DurablePinned` type that does not need references from outside.
+#[lang = "durable_owned"]
+pub unsafe trait DurableOwned: DurablePinned {}
+
+unsafe impl<T: Durable> DurablePinned for T {
+    unsafe fn save_pinned(this: *const Self, out: &mut dyn Sink) -> Result<(), Error> {
+        unsafe { (*this).save(out) }
+    }
+
+    unsafe fn restore_pinned(slot: *mut Self, src: &mut dyn Source) -> Result<(), Error> {
+        unsafe { T::restore(slot, src) }
+    }
+
+    unsafe fn attach(_: *mut Self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+unsafe impl<T: Durable> DurableOwned for T {}
+
+#[lang = "durable_save_reference"]
+fn save_reference(
+    out: &mut dyn Sink,
+    name: &'static str,
+    path: &'static str,
+) -> Result<(), Error> {
+    out.put(Token::Reference { name: name.to_owned(), path: path.to_owned() })
+}
+
+#[lang = "durable_restore_reference"]
+fn restore_reference(
+    src: &mut dyn Source,
+    name: &'static str,
+    path: &'static str,
+) -> Result<(), Error> {
+    if src.has_reference(name, path)? { Ok(()) } else { Err(reference_changed(path)) }
+}
+
+#[lang = "durable_reference_changed"]
+fn reference_changed(path: &'static str) -> Error {
+    Error::ReferenceChanged(path.to_owned())
 }
 
 #[lang = "durable_save_header"]
@@ -255,7 +315,7 @@ unsafe impl<T: Durable, E: Durable> Durable for Result<T, E> {
     }
 }
 
-unsafe fn restore_value<T: Durable>(src: &mut dyn Source) -> Result<T, Error> {
+pub unsafe fn restore_value<T: Durable>(src: &mut dyn Source) -> Result<T, Error> {
     let mut slot = MaybeUninit::uninit();
     unsafe {
         T::restore(slot.as_mut_ptr(), src)?;
@@ -351,6 +411,12 @@ impl Source for Cursor {
         self.search(|token| matches!(token, Token::Moved(other) if other == name))
     }
 
+    fn has_reference(&mut self, name: &str, path: &str) -> Result<bool, Error> {
+        self.search(|token| {
+            matches!(token, Token::Reference { name: n, path: p } if n == name && p == path)
+        })
+    }
+
     fn leave(&mut self) -> Result<(), Error> {
         self.search(|_| false)?;
         self.futures.pop();
@@ -366,7 +432,10 @@ pub fn save<F: Durable>(future: &F) -> Result<Vec<Token>, Error> {
 
 /// Like `save`, but without the hashes of the source.
 pub fn save_tokens<F: Durable>(future: &F) -> Vec<Token> {
-    let mut tokens = save(future).unwrap();
+    without_hashes(save(future).unwrap())
+}
+
+fn without_hashes(mut tokens: Vec<Token>) -> Vec<Token> {
     for token in &mut tokens {
         if let Token::Header { source, .. } = token {
             *source = 0;
@@ -375,12 +444,55 @@ pub fn save_tokens<F: Durable>(future: &F) -> Vec<Token> {
     tokens
 }
 
+/// Saves a pinned future. It can be polled further.
+pub fn save_pinned<F: DurablePinned>(future: Pin<&mut F>) -> Result<Vec<Token>, Error> {
+    let mut tokens = Tokens::default();
+    unsafe {
+        let future: *mut F = future.get_unchecked_mut();
+        let result = F::save_pinned(future, &mut tokens);
+        F::attach(future).unwrap();
+        result?;
+    }
+    Ok(tokens.0)
+}
+
+/// Like `save_pinned`, but without the hashes of the source.
+pub fn save_pinned_tokens<F: DurablePinned>(future: Pin<&mut F>) -> Vec<Token> {
+    without_hashes(save_pinned(future).unwrap())
+}
+
+/// Turns `future`, which has not been started, into the one that has been saved. It keeps the
+/// references among its arguments.
+pub fn restore_pinned<F: DurablePinned>(
+    future: F,
+    tokens: Vec<Token>,
+) -> Result<Pin<Box<F>>, Error> {
+    let len = tokens.len();
+    let mut source = Cursor { tokens, position: 0, futures: Vec::new() };
+    let mut slot = Box::new(MaybeUninit::new(future));
+    unsafe {
+        let ptr = slot.as_mut_ptr();
+        ptr.drop_in_place();
+        F::restore_pinned(ptr, &mut source)?;
+        assert_eq!(source.position, len);
+        if let Err(error) = F::attach(ptr) {
+            ptr.drop_in_place();
+            return Err(error);
+        }
+        Ok(Box::into_pin(slot.assume_init()))
+    }
+}
+
 pub fn header(function: &str, state: &str) -> Token {
     Token::Header { function: function.to_owned(), source: 0, state: state.to_owned() }
 }
 
 pub fn field(name: &str) -> Token {
     Token::Field(name.to_owned())
+}
+
+pub fn reference(name: &str, path: &str) -> Token {
+    Token::Reference { name: name.to_owned(), path: path.to_owned() }
 }
 
 pub fn str(s: &str) -> Token {
@@ -448,6 +560,44 @@ where
         let future = restore(&make, tokens.clone()).unwrap();
         assert_eq!(save(&future).unwrap(), tokens);
         assert_eq!(finish(future), expected);
+    }
+    unreachable!()
+}
+
+pub fn poll_pinned<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+    future.poll(&mut Context::from_waker(Waker::noop()))
+}
+
+pub fn finish_pinned<F: Future>(mut future: Pin<&mut F>) -> F::Output {
+    loop {
+        if let Poll::Ready(output) = poll_pinned(future.as_mut()) {
+            return output;
+        }
+    }
+}
+
+/// Like `check_round_trips` for pinned futures. This also continues the original future after it
+/// has been saved. `make` has to return a new future with the same references.
+pub fn check_pinned_round_trips<F>(mut make: impl FnMut() -> F) -> usize
+where
+    F: Future<Output: PartialEq + std::fmt::Debug> + DurablePinned,
+{
+    let expected = finish_pinned(pin!(make()));
+    for polls in 0.. {
+        let mut future = Box::pin(make());
+        for _ in 0..polls {
+            if let Poll::Ready(output) = poll_pinned(future.as_mut()) {
+                assert_eq!(output, expected);
+                return polls - 1;
+            }
+        }
+        let tokens = save_pinned(future.as_mut()).unwrap();
+        assert_eq!(finish_pinned(future.as_mut()), expected);
+        drop(future);
+
+        let mut future = restore_pinned(make(), tokens.clone()).unwrap();
+        assert_eq!(save_pinned(future.as_mut()).unwrap(), tokens);
+        assert_eq!(finish_pinned(future.as_mut()), expected);
     }
     unreachable!()
 }

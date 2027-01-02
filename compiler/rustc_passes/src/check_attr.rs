@@ -182,7 +182,7 @@ impl<'tcx> CheckAttrVisitor<'tcx> {
                 self.check_proc_macro(hir_id, target, ProcMacroKind::Derive)
             }
             AttributeKind::MayDangle(attr_span) => self.check_may_dangle(hir_id, *attr_span),
-            AttributeKind::Durable(attr_span, _) => {
+            AttributeKind::Durable { span: attr_span, .. } => {
                 self.check_durable(*attr_span, span, hir_id, target)
             }
             AttributeKind::Doc(attr) => self.check_doc_attrs(attr, hir_id, target),

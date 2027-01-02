@@ -1873,10 +1873,13 @@ impl<'a, 'tcx> MirBorrowckCtxt<'a, '_, 'tcx> {
         debug!("check_for_local_borrow({:?})", borrow);
 
         if borrow_of_local_data(borrow.borrowed_place) {
-            let err = self.cannot_borrow_across_coroutine_yield(
+            let mut err = self.cannot_borrow_across_coroutine_yield(
                 self.retrieve_borrow_spans(borrow).var_or_use(),
                 yield_span,
             );
+            if self.infcx.tcx.coroutine_is_durable(self.body.source.def_id()) {
+                err.help("a `#[durable(pinned)]` future can hold borrows, but it cannot be moved");
+            }
 
             self.buffer_error(err);
         }

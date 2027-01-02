@@ -55,31 +55,57 @@ impl SingleAttributeParser for DurableParser {
         Allow(Target::Method(MethodKind::TraitImpl)),
     ]);
     const STABILITY: AttributeStability = unstable!(durable_coroutines);
-    const TEMPLATE: AttributeTemplate = template!(Word, List: &[r#"name = "...""#]);
+    const TEMPLATE: AttributeTemplate = template!(Word, List: &[r#"name = "...""#, "pinned"]);
 
     fn convert(cx: &mut AcceptContext<'_, '_>, args: &ArgParser) -> Option<AttributeKind> {
-        let name = match args {
-            ArgParser::NoArgs => None,
+        let mut name = None;
+        let mut pinned = false;
+        match args {
+            ArgParser::NoArgs => {}
             ArgParser::List(list) => {
-                let single = cx.expect_single(list)?;
-                let (key, value) = cx.expect_name_value(single, single.span(), Some(sym::name))?;
-                if key.name != sym::name {
-                    cx.adcx().expected_specific_argument(key.span, &[sym::name]);
+                if list.is_empty() {
+                    cx.adcx().expected_at_least_one_argument(list.span);
                     return None;
                 }
-                let name = cx.expect_string_literal(value)?;
-                if name.is_empty() {
-                    cx.adcx().expected_non_empty_string_literal(value.value_span);
-                    return None;
+                for arg in list.mixed() {
+                    let Some(meta) = arg.meta_item() else {
+                        cx.adcx().expected_specific_argument(arg.span(), &[sym::name, sym::pinned]);
+                        return None;
+                    };
+                    let key = meta.path().word()?;
+                    let is_duplicate = match key.name {
+                        sym::name => name.is_some(),
+                        sym::pinned => pinned,
+                        _ => {
+                            cx.adcx()
+                                .expected_specific_argument(meta.span(), &[sym::name, sym::pinned]);
+                            return None;
+                        }
+                    };
+                    if is_duplicate {
+                        cx.adcx().duplicate_key(meta.span(), key.name);
+                        return None;
+                    }
+                    if key.name == sym::pinned {
+                        cx.expect_no_args(meta.args())?;
+                        pinned = true;
+                        continue;
+                    }
+                    let (_, value) = cx.expect_name_value(arg, arg.span(), Some(sym::name))?;
+                    let value_name = cx.expect_string_literal(value)?;
+                    if value_name.is_empty() {
+                        cx.adcx().expected_non_empty_string_literal(value.value_span);
+                        return None;
+                    }
+                    name = Some(value_name);
                 }
-                Some(name)
             }
             ArgParser::NameValue(_) => {
                 let attr_span = cx.attr_span;
                 cx.adcx().expected_list_or_no_args(attr_span);
                 return None;
             }
-        };
-        Some(AttributeKind::Durable(cx.attr_span, name))
+        }
+        Some(AttributeKind::Durable { span: cx.attr_span, name, pinned })
     }
 }

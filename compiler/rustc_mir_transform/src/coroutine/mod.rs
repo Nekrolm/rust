@@ -61,7 +61,7 @@ use drop::{
     create_coroutine_drop_shim_proxy_async, elaborate_coroutine_drops, has_async_drops,
     insert_clean_drop,
 };
-pub(super) use durable::{compute_durable_init_state, record_drop_flags};
+pub(super) use durable::{compute_durable_init_state, field_ty, record_drop_flags};
 pub(super) use layout::mir_coroutine_witnesses;
 use layout::{CoroutineSavedLocals, compute_layout, locals_live_across_suspend_points};
 use rustc_abi::{FieldIdx, VariantIdx};

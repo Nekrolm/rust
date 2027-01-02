@@ -11,6 +11,8 @@ LL | |     other().await;
 LL | |     drop(borrow);
 LL | | }
    | |_- within this `async` fn body
+   |
+   = help: a `#[durable(pinned)]` future can hold borrows, but it cannot be moved
 
 error[E0626]: borrow may still be in use when `async` fn body yields
   --> $DIR/borrow-across-await.rs:22:23
@@ -25,6 +27,8 @@ LL | |     std::mem::replace(&mut value, first(Vec::new()).await);
 LL | |
 LL | | }
    | |_- within this `async` fn body
+   |
+   = help: a `#[durable(pinned)]` future can hold borrows, but it cannot be moved
 
 error[E0626]: borrow may still be in use when `async` fn body yields
   --> $DIR/borrow-across-await.rs:29:12
@@ -36,6 +40,8 @@ LL | |     by_ref(&value).await;
    | |            ^^^^^^  ----- possible yield occurs here
 LL | | }
    | |_- within this `async` fn body
+   |
+   = help: a `#[durable(pinned)]` future can hold borrows, but it cannot be moved
 
 error[E0626]: borrow may still be in use when `async` fn body yields
   --> $DIR/borrow-across-await.rs:38:5
@@ -51,6 +57,8 @@ LL | |     value.push_str(&suffix().await);
 LL | |     value.push_str(&suffix);
 LL | | }
    | |_- within this `async` fn body
+   |
+   = help: a `#[durable(pinned)]` future can hold borrows, but it cannot be moved
 
 error: aborting due to 4 previous errors
 
