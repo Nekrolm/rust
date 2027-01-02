@@ -1,5 +1,5 @@
-// Durable functions are ordinary `async fn` apart from their future being movable, which makes it
-// `Unpin`. Loops and nested awaits must not trip the check for borrows across suspension points.
+// `#[durable]` does not restrict what can be used in an `async fn`, as long as the library with the
+// lang trait is not linked.
 //@ edition: 2024
 //@ revisions: old next
 //@ ignore-compare-mode-next-solver (explicit revisions)
@@ -36,6 +36,14 @@ async fn awaits(name: String, count: u32) -> String {
     result
 }
 
+#[durable]
+async fn borrows(mut value: String, other: &str) -> usize {
+    let borrow = &mut value;
+    let short = other.trim();
+    borrow.push_str(&simple(1).await.to_string());
+    borrow.len() + short.len()
+}
+
 struct S;
 
 impl S {
@@ -46,10 +54,8 @@ impl S {
     }
 }
 
-fn is_unpin<T: Unpin>(_: T) {}
-
 fn main() {
-    is_unpin(simple(0));
-    is_unpin(awaits(String::new(), 0));
-    is_unpin(S.method());
+    drop(awaits(String::new(), 0));
+    drop(borrows(String::new(), ""));
+    drop(S.method());
 }

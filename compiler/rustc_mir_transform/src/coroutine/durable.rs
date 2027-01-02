@@ -1,4 +1,4 @@
-//! Support for coroutines of `#[durable] async fn`, whose state can be saved between polls.
+//! Support for coroutines of `#[durable]` items, whose state can be saved between polls.
 //!
 //! The coroutine layout tells which locals are stored at a suspension point, but not if they still
 //! hold a value: a local that is conditionally moved is stored together with its drop flag, and only
@@ -10,23 +10,25 @@
 //! - The state transform combines it with the coroutine layout to a [`DurableLayout`]. This is what
 //!   the `Durable` shims are built from.
 
-use itertools::Itertools;
 use rustc_abi::{FieldIdx, VariantIdx};
 use rustc_data_structures::fx::{FxIndexMap, FxIndexSet};
 use rustc_errors::ErrorGuaranteed;
+use rustc_hir::def_id::DefId;
 use rustc_index::IndexVec;
 use rustc_index::bit_set::{BitMatrix, DenseBitSet, MixedBitSet};
 use rustc_middle::mir::interpret::Scalar;
 use rustc_middle::mir::visit::{PlaceContext, Visitor};
 use rustc_middle::mir::*;
-use rustc_middle::ty::{self, CoroutineArgs, CoroutineArgsExt, Ty, TyCtxt};
+use rustc_middle::ty::{self, CoroutineArgs, CoroutineArgsExt, Ty, TyCtxt, Upcast};
 use rustc_mir_dataflow::impls::{MaybeInitializedPlaces, MaybeUninitializedPlaces};
 use rustc_mir_dataflow::move_paths::{LookupResult, MoveData, MovePathIndex};
 use rustc_mir_dataflow::{
     Analysis, MaybeReachable, ResultsCursor, move_path_children_matching, on_all_children_bits,
 };
 use rustc_span::{Span, Symbol, span_bug, sym};
-use rustc_trait_selection::infer::{InferCtxtExt as _, TyCtxtInferExt as _};
+use rustc_trait_selection::infer::TyCtxtInferExt as _;
+use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt as _;
+use rustc_trait_selection::traits::{Obligation, ObligationCause};
 use tracing::instrument;
 
 use crate::diagnostics;
@@ -54,12 +56,9 @@ pub(crate) fn compute_durable_init_state<'tcx>(
     }
 
     let captures = move_captures_to_locals(tcx, body);
-    let is_pinned = tcx.coroutine_is_durable_pinned(body.source.def_id());
-    let mut suspended = FxIndexMap::default();
-    if is_pinned {
-        keep_reference_arguments(tcx, body);
-        suspended = suspended_locals(tcx, body);
-    }
+    keep_external_upvars(tcx, body);
+    let mut tainted = check_upvars(tcx, body);
+    let mut suspended = suspended_locals(tcx, body);
 
     // Drop elaboration does not care about types without drop glue. However, parts of them may have
     // been moved as well, so we have to track them here.
@@ -70,23 +69,20 @@ pub(crate) fn compute_durable_init_state<'tcx>(
     let mut guards: FxIndexMap<Local, Guard> = FxIndexMap::default();
     let mut drop_flags = Vec::new();
     let mut new_locals = body.local_decls.len()..;
-    let mut tainted = None;
     let mut reported = FxIndexSet::default();
     for (block, data) in body.basic_blocks.iter_enumerated() {
         let TerminatorKind::Yield { .. } = data.terminator.kind else { continue };
 
         analysis.seek_before_terminator(block);
-        let suspended = suspended.swap_remove(&block);
+        let suspended = suspended.swap_remove(&block).unwrap();
         let locals = body.local_decls.indices().map(|local| {
-            if let Some(suspended) = &suspended {
-                // Memory for borrowed locals is reserved as long as they exist, but there is nothing
-                // to save once neither the local nor a reference to it is used anymore.
-                if !suspended.needed.contains(local) {
-                    return DurableLocal::Uninit;
-                }
-                if suspended.references.contains(local) {
-                    return DurableLocal::Reference;
-                }
+            // Memory for borrowed locals is reserved as long as they exist, but there is nothing to
+            // save once neither the local nor a reference to it is used anymore.
+            if !suspended.needed.contains(local) {
+                return DurableLocal::Uninit;
+            }
+            if suspended.references.contains(local) {
+                return DurableLocal::Reference;
             }
 
             let intact = match analysis.local_state(block, local) {
@@ -116,23 +112,16 @@ pub(crate) fn compute_durable_init_state<'tcx>(
         });
         let locals: IndexVec<Local, DurableLocal> = locals.collect();
         let source_info = data.terminator.source_info;
-        let mut references = Vec::new();
-        if let Some(suspended) = suspended {
-            tainted = check_suspended_locals(
-                tcx,
-                body,
-                source_info.span,
-                &suspended,
-                &locals,
-                &mut reported,
-            )
-            .or(tainted);
-            references = suspended.origins;
-            // The coroutine may still have to drop a future that has been moved before.
-            references.retain(|reference| {
-                !matches!(reference.base, DurableBase::Local(base) if locals[base] == DurableLocal::Uninit)
-            });
+        if tainted.is_none() || !reported.is_empty() {
+            let span = source_info.span;
+            tainted = check_suspended_locals(tcx, body, span, &suspended, &locals, &mut reported)
+                .or(tainted);
         }
+        let mut references = suspended.origins;
+        // The coroutine may still have to drop a future that has been moved before.
+        references.retain(|reference| {
+            !matches!(reference.base, DurableBase::Local(base) if locals[base] == DurableLocal::Uninit)
+        });
         suspension_points.push(DurableSuspensionPoint { source_info, locals, references });
     }
 
@@ -148,12 +137,21 @@ pub(crate) fn compute_durable_init_state<'tcx>(
     Some(DurableInitState { suspension_points, drop_flags, captures })
 }
 
-/// The references among the arguments of a pinned coroutine are needed whenever its references are
-/// restored. This is not only done after the coroutine has been restored, but also after it has been
-/// saved, in any state. So they have to stay where they are, as upvars, even though the desugaring of
-/// `async fn` moves all arguments into locals. This turns these moves into reborrows.
-fn keep_reference_arguments<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
-    let external_args = tcx.durable_external_args(tcx.parent(body.source.def_id()));
+/// The coroutine that `body` belongs to. This is also correct for by-move bodies of async closures.
+fn coroutine_def_id(body: &Body<'_>) -> Option<DefId> {
+    match body.local_decls[ty::CAPTURE_STRUCT_LOCAL].ty.kind() {
+        ty::Coroutine(def_id, _) => Some(def_id),
+        _ => None,
+    }
+}
+
+/// References from outside are needed whenever the references of a coroutine are restored. This is not
+/// only done after the coroutine has been restored, but also after it has been saved, in any state. So
+/// they have to stay where they are, as upvars, even though the coroutine moves all of its upvars into
+/// locals when it starts. This turns these moves into reborrows.
+fn keep_external_upvars<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
+    let Some(coroutine) = coroutine_def_id(body) else { return };
+    let external_upvars = tcx.coroutine_external_upvars(coroutine);
     let local_decls = &body.local_decls;
     for data in body.basic_blocks.as_mut_preserves_cfg() {
         for statement in &mut data.statements {
@@ -161,7 +159,7 @@ fn keep_reference_arguments<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
                 && let Rvalue::Use(Operand::Move(place), _) = *rvalue
                 && place.local == ty::CAPTURE_STRUCT_LOCAL
                 && let [ProjectionElem::Field(index, ty)] = place.projection[..]
-                && external_args[index.as_usize()]
+                && external_upvars.get(index.as_usize()) == Some(&true)
             {
                 *rvalue = match ty.kind() {
                     ty::Ref(region, _, ty::Mutability::Mut) => {
@@ -185,6 +183,51 @@ fn keep_reference_arguments<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
             }
         }
     }
+}
+
+/// Whether the values of this type are `Durable` without references from outside. Returns `None` if they
+/// are not even `Durable`, or if there is no such trait.
+fn is_owned<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, ty: Ty<'tcx>) -> Option<bool> {
+    let items = tcx.lang_items();
+    let durable_trait = items.durable_trait()?;
+    let (refs, owned) = (items.durable_refs()?, items.durable_refs_owned()?);
+
+    let (infcx, param_env) = tcx.infer_ctxt().build_with_typing_env(body.typing_env(tcx));
+    let holds = |predicate: ty::Clause<'tcx>| {
+        let obligation = Obligation::new(tcx, ObligationCause::dummy(), param_env, predicate);
+        infcx.predicate_must_hold_modulo_regions(&obligation)
+    };
+    if !holds(ty::TraitRef::new(tcx, durable_trait, [ty]).upcast(tcx)) {
+        return None;
+    }
+    let projection = ty::ProjectionClause {
+        projection_term: ty::AliasTerm::new(
+            tcx,
+            ty::AliasTermKind::ProjectionTy { def_id: refs },
+            [ty],
+        ),
+        term: tcx.type_of(owned).instantiate_identity().skip_norm_wip().into(),
+    };
+    Some(holds(projection.upcast(tcx)))
+}
+
+/// Reports an error for each upvar that has to be saved, but depends on references from outside. Only
+/// references themselves are provided by whoever restores the coroutine.
+fn check_upvars<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<ErrorGuaranteed> {
+    let ty::Coroutine(coroutine, args) = body.local_decls[ty::CAPTURE_STRUCT_LOCAL].ty.kind()
+    else {
+        return None;
+    };
+    let (names, _) = captures(tcx, body);
+    let external_upvars = tcx.coroutine_external_upvars(coroutine);
+    let upvar_tys = args.as_coroutine().upvar_tys();
+    let mut guar = None;
+    for ((ty, &is_external), &(_, span)) in upvar_tys.iter().zip(external_upvars).zip(&names) {
+        if !is_external && is_owned(tcx, body, ty) == Some(false) {
+            guar = Some(tcx.dcx().emit_err(diagnostics::DurableUpvarNotOwned { span, ty }));
+        }
+    }
+    guar
 }
 
 /// Reports an error for each local that is stored at a suspension point, but cannot be restored. What
@@ -214,16 +257,10 @@ fn check_suspended_locals<'tcx>(
         }
     }
 
-    let (Some(pinned_trait), Some(owned_trait)) =
-        (tcx.lang_items().durable_pinned_trait(), tcx.lang_items().durable_owned_trait())
-    else {
+    if tcx.lang_items().durable_trait().is_none() {
         // There is nothing that could save this future.
         return guar;
-    };
-    let (infcx, param_env) = tcx.infer_ctxt().build_with_typing_env(body.typing_env(tcx));
-    let implements = |trait_def_id, ty| {
-        infcx.type_implements_trait(trait_def_id, [ty], param_env).must_apply_modulo_regions()
-    };
+    }
     for local in suspended.needed.iter() {
         if suspended.references.contains(local)
             || suspended.futures.contains(local)
@@ -232,7 +269,8 @@ fn check_suspended_locals<'tcx>(
             continue;
         }
         let LocalDecl { ty, source_info, .. } = body.local_decls[local];
-        if implements(owned_trait, ty) || !reported.insert(local) {
+        let is_owned = is_owned(tcx, body, ty);
+        if is_owned == Some(true) || !reported.insert(local) {
             continue;
         }
 
@@ -245,10 +283,10 @@ fn check_suspended_locals<'tcx>(
                 ty,
                 reason,
             })
-        } else if implements(pinned_trait, ty) {
+        } else if is_owned == Some(false) {
             tcx.dcx().emit_err(diagnostics::DurableNotOwned { span, suspension_span, ty })
         } else {
-            tcx.dcx().span_delayed_bug(span, format!("`{ty}` is not `DurablePinned`"))
+            tcx.dcx().span_delayed_bug(span, format!("`{ty}` is not `Durable`"))
         });
     }
     guar
@@ -803,51 +841,12 @@ fn saved_locals<'tcx>(
     saved_locals
 }
 
-/// Locals can be stored even though they have been moved, for instance if they were borrowed before.
-/// If a local is never initialized while it is stored then there is nothing to save, so its type does
-/// not have to be `Durable`. This excludes it from the witness types.
+/// Excludes everything from the types that have to be `Durable` that is not going to be saved. These are
+/// references, because they are restored by borrowing again, and locals without a value. The latter can
+/// be stored if they were borrowed before they have been moved.
 ///
-/// [`compute_durable_init_state`] will come to the same conclusion later. It is fine for other traits as well, as nothing can access what has been moved in a movable coroutine.
-pub(super) fn ignore_moved_locals<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    body: &Body<'tcx>,
-    remap: &IndexVec<Local, Option<(Ty<'tcx>, VariantIdx, FieldIdx)>>,
-    layout: &mut CoroutineLayout<'tcx>,
-) {
-    let move_data = MoveData::gather_moves(body, tcx, |_| true);
-    let mut analysis = InitAnalysis::new(tcx, body, &move_data);
-
-    let saved_locals = saved_locals(remap, layout);
-    let mut maybe_init = DenseBitSet::new_empty(layout.field_tys.len());
-    let suspending_blocks = body
-        .basic_blocks
-        .iter_enumerated()
-        .filter(|(_, data)| matches!(data.terminator.kind, TerminatorKind::Yield { .. }));
-    for ((block, _), fields) in suspending_blocks
-        .zip_eq(layout.variant_fields.iter().skip(CoroutineArgs::RESERVED_VARIANTS))
-    {
-        analysis.seek_before_terminator(block);
-        for &field in fields {
-            match analysis.local_state(block, saved_locals[field].unwrap()) {
-                LocalState::Uninit | LocalState::Emptied => {}
-                LocalState::Init
-                | LocalState::MaybeInit
-                | LocalState::PartiallyInit
-                | LocalState::MaybeEmptied => {
-                    maybe_init.insert(field);
-                }
-            }
-        }
-    }
-
-    for (field, decl) in layout.field_tys.iter_enumerated_mut() {
-        decl.ignore_for_traits |= !maybe_init.contains(field);
-    }
-}
-
-/// Does the same as [`ignore_moved_locals`] for a pinned coroutine, but only for the `DurablePinned`
-/// trait. Other traits have to take into account everything that may be reachable, including
-/// references.
+/// [`compute_durable_init_state`] will come to the same conclusion later. Other traits have to take into
+/// account everything that may be reachable, so this does not apply to them.
 pub(super) fn ignore_references<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,

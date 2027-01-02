@@ -87,9 +87,6 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
                 Some(LangItem::Durable) => {
                     self.assemble_candidates_for_durable(obligation, &mut candidates);
                 }
-                Some(LangItem::DurablePinned | LangItem::DurableOwned) => {
-                    self.assemble_candidates_for_durable_pinned(obligation, &mut candidates);
-                }
                 Some(LangItem::DiscriminantKind) => {
                     // `DiscriminantKind` is automatically implemented for every type.
                     candidates.vec.push(BuiltinCandidate);
@@ -823,13 +820,7 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
                     candidates.ambiguous = true;
                 }
                 ty::Coroutine(coroutine_def_id, _) => {
-                    if self.tcx().is_lang_item(def_id, LangItem::Unpin)
-                        // `.await` pins the awaited future inside of the coroutine, so a durable
-                        // coroutine can only be `Unpin` if everything that it stores is. It thus
-                        // gets the normal auto-impl candidate.
-                        && (!self.tcx().coroutine_is_durable(coroutine_def_id)
-                            || self.tcx().coroutine_is_durable_pinned(coroutine_def_id))
-                    {
+                    if self.tcx().is_lang_item(def_id, LangItem::Unpin) {
                         match self.tcx().coroutine_movability(coroutine_def_id) {
                             hir::Movability::Static => {
                                 // Immovable coroutines are never `Unpin`, so
@@ -1261,8 +1252,8 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
         }
     }
 
-    /// Assembles `Durable` candidates: the built-in impl for coroutines of `#[durable] async fn`,
-    /// and impls from libraries for everything else.
+    /// Assembles `Durable` candidates: the built-in impl for coroutines of `#[durable]` items, and
+    /// impls from libraries for everything else.
     #[instrument(level = "debug", skip(self, candidates))]
     fn assemble_candidates_for_durable(
         &mut self,
@@ -1270,52 +1261,12 @@ impl<'cx, 'tcx> SelectionContext<'cx, 'tcx> {
         candidates: &mut SelectionCandidateSet<'tcx>,
     ) {
         match self.infcx.shallow_resolve(obligation.self_ty().skip_binder()).kind() {
-            ty::Coroutine(def_id, args) => {
-                if self.should_stall_coroutine(def_id) {
-                    candidates.ambiguous = true;
-                } else if self.tcx().coroutine_is_durable(def_id)
-                    && !self.tcx().coroutine_is_durable_pinned(def_id)
-                {
-                    let resolved_upvars =
-                        self.infcx.shallow_resolve(args.as_coroutine().tupled_upvars_ty());
-                    if resolved_upvars.is_ty_var() {
-                        // Not yet resolved.
-                        candidates.ambiguous = true;
-                    } else {
-                        candidates.vec.push(BuiltinCandidate);
-                    }
-                }
-            }
-
-            ty::CoroutineWitness(..) => candidates.vec.push(BuiltinCandidate),
-
             // Coroutines never use impls from libraries, not even blanket ones: a library cannot
             // know how to save a coroutine.
-            _ => self.assemble_candidates_from_impls(obligation, candidates),
-        }
-    }
-
-    /// Assembles `DurablePinned` and `DurableOwned` candidates: the built-in impls for coroutines of
-    /// `#[durable(pinned)] async fn`, and impls from libraries for everything else, including other
-    /// durable coroutines.
-    #[instrument(level = "debug", skip(self, candidates))]
-    fn assemble_candidates_for_durable_pinned(
-        &mut self,
-        obligation: &PolyTraitObligation<'tcx>,
-        candidates: &mut SelectionCandidateSet<'tcx>,
-    ) {
-        let tcx = self.tcx();
-        match self.infcx.shallow_resolve(obligation.self_ty().skip_binder()).kind() {
-            ty::Coroutine(def_id, _) if self.should_stall_coroutine(def_id) => {
-                candidates.ambiguous = true;
-            }
-
-            ty::Coroutine(def_id, _) if tcx.coroutine_is_durable_pinned(def_id) => {
-                // A future that gets references from outside is not `DurableOwned`.
-                let is_owned = !tcx.durable_external_args(tcx.parent(def_id)).contains(&true);
-                if is_owned
-                    || tcx.is_lang_item(obligation.predicate.def_id(), LangItem::DurablePinned)
-                {
+            ty::Coroutine(def_id, _) => {
+                if self.should_stall_coroutine(def_id) {
+                    candidates.ambiguous = true;
+                } else if self.tcx().coroutine_is_durable(def_id) {
                     candidates.vec.push(BuiltinCandidate);
                 }
             }

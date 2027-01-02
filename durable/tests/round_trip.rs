@@ -1,7 +1,7 @@
 #![feature(durable_coroutines)]
 
 use std::collections::BTreeMap;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 
@@ -59,12 +59,12 @@ fn every_suspension_point() {
     let expected = block_on(report(words()));
     assert_eq!(expected.counts["a"], 2);
 
-    let mut future = report(words());
-    let mut snapshots = vec![save(&future).unwrap()];
+    let mut future = Box::pin(report(words()));
+    let mut snapshots = vec![save(future.as_mut()).unwrap()];
     let result = loop {
         match poll_once(&mut future) {
             Poll::Ready(result) => break result,
-            Poll::Pending => snapshots.push(save(&future).unwrap()),
+            Poll::Pending => snapshots.push(save(future.as_mut()).unwrap()),
         }
         // Continue with a restored future each time.
         future = unsafe { restore_like(report, snapshots.last().unwrap()).unwrap() };
@@ -87,9 +87,9 @@ async fn wait(timer: Sleep) -> SystemTime {
 #[test]
 fn timer_keeps_its_deadline() {
     let deadline = SystemTime::now() + Duration::from_millis(200);
-    let mut future = wait(sleep_until(deadline));
+    let mut future = Box::pin(wait(sleep_until(deadline)));
     assert!(poll_once(&mut future).is_pending());
-    let snapshot = save(&future).unwrap();
+    let snapshot = save(future.as_mut()).unwrap();
     drop(future);
 
     // The restored timer has to be registered again, or this would hang.
@@ -106,10 +106,10 @@ fn timer_keeps_its_deadline() {
 #[test]
 fn stored_snapshot() {
     let snapshot = include_bytes!("count.snapshot");
-    let mut future = count("word".to_owned());
+    let mut future = Box::pin(count("word".to_owned()));
     assert!(poll_once(&mut future).is_pending());
     assert_eq!(
-        save(&future).unwrap().escape_ascii().to_string(),
+        save(future.as_mut()).unwrap().escape_ascii().to_string(),
         snapshot.escape_ascii().to_string()
     );
     assert_eq!(block_on(unsafe { restore_like(count, snapshot).unwrap() }), 4);
@@ -117,7 +117,7 @@ fn stored_snapshot() {
 
 #[test]
 fn rejected_snapshots() {
-    let snapshot = save(&count("a".to_owned())).unwrap();
+    let snapshot = save(pin!(count("a".to_owned()))).unwrap();
     let restore = |snapshot: &[u8]| unsafe { restore_like(count, snapshot) }.err();
 
     assert!(restore(&snapshot).is_none());

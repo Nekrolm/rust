@@ -1,5 +1,4 @@
-//! Shims that implement the `Durable` lang trait for coroutines of `#[durable] async fn`, and
-//! `DurablePinned` for those of `#[durable(pinned)] async fn`.
+//! Shims that implement the `Durable` lang trait for coroutines of `#[durable]` items.
 //!
 //! What a saved coroutine looks like is up to the library. The shims call its functions with:
 //!
@@ -12,7 +11,7 @@
 //! Nothing in there depends on MIR or on the layout of the coroutine, so a program can restore what
 //! another build of it has saved. Values are looked up by name.
 //!
-//! References are not values. `DurablePinned` has a separate function that borrows everything again,
+//! References are not values. `Durable` has a separate function that borrows everything again,
 //! which is called after a coroutine has been restored. Saving reads all values, which invalidates
 //! mutable references to them, so it is necessary after that as well. This function expects that the
 //! arguments of the coroutine which are references are present, no matter in which state it is. For a
@@ -49,7 +48,7 @@ use crate::{MirPass, coroutine};
 const OK: VariantIdx = VariantIdx::ZERO;
 const ERR: VariantIdx = VariantIdx::from_usize(1);
 
-/// Builds a shim for a method of `Durable` or `DurablePinned`, which is given by `def_id`.
+/// Builds a shim for a method of `Durable`, which is given by `def_id`.
 #[instrument(level = "debug", skip(tcx), ret)]
 pub(super) fn build_durable_shim<'tcx>(
     tcx: TyCtxt<'tcx>,
@@ -58,9 +57,9 @@ pub(super) fn build_durable_shim<'tcx>(
 ) -> Body<'tcx> {
     let builder = DurableShimBuilder::new(tcx, def_id, self_ty);
     match tcx.as_lang_item(def_id) {
-        Some(LangItem::DurableSave | LangItem::DurablePinnedSave) => builder.build_save(),
-        Some(LangItem::DurableRestore | LangItem::DurablePinnedRestore) => builder.build_restore(),
-        Some(LangItem::DurablePinnedAttach) => {
+        Some(LangItem::DurableSave) => builder.build_save(),
+        Some(LangItem::DurableRestore) => builder.build_restore(),
+        Some(LangItem::DurableAttach) => {
             let mut body = builder.build_attach();
             // References may point into boxes and behind other references.
             Derefer.run_pass(tcx, &mut body);
@@ -213,12 +212,12 @@ impl<'tcx> DurableShimBuilder<'tcx> {
         new_body(source, self.blocks, self.local_decls, self.arg_count, self.span)
     }
 
-    /// The coroutine. The first argument of all methods is a reference or a raw pointer to it.
+    /// The coroutine. The first argument of all methods is a raw pointer to it.
     fn coroutine(&self) -> Place<'tcx> {
         self.tcx.mk_place_deref(Place::from(Local::arg(0)))
     }
 
-    /// `save(&self, out) -> Result<(), Error>`
+    /// `save(this, out) -> Result<(), Error>`
     fn build_save(mut self) -> Body<'tcx> {
         let entry = self.block(false);
         let return_ = self.block(false);
@@ -609,24 +608,13 @@ impl<'tcx> DurableShimBuilder<'tcx> {
         is_same
     }
 
-    /// A pointer to `field` that can be passed to a method of the trait: a reference for
-    /// `Durable::save`, and a raw pointer for all others.
+    /// A pointer to `field` that can be passed to a method of the trait.
     fn borrow_for_self(&mut self, block: BasicBlock, field: Field<'tcx>) -> Operand<'tcx> {
-        let tcx = self.tcx;
-        let (ty, rvalue) = match self.local_decls[Local::arg(0)].ty.kind() {
-            ty::Ref(region, _, mutability) => {
-                assert!(mutability.is_not());
-                let rvalue = Rvalue::Ref(region, BorrowKind::Shared, field.place);
-                (Ty::new_imm_ref(tcx, region, field.ty), rvalue)
-            }
-            ty::RawPtr(_, mutability) => {
-                let rvalue = Rvalue::RawPtr(mutability.into(), field.place);
-                (Ty::new_ptr(tcx, field.ty, mutability), rvalue)
-            }
-            _ => span_bug!(self.span, "unexpected receiver of a durable method"),
+        let ty::RawPtr(_, mutability) = self.local_decls[Local::arg(0)].ty.kind() else {
+            span_bug!(self.span, "unexpected receiver of a durable method");
         };
-        let pointer = self.temp(ty);
-        self.assign(block, pointer, rvalue);
+        let pointer = self.temp(Ty::new_ptr(self.tcx, field.ty, mutability));
+        self.assign(block, pointer, Rvalue::RawPtr(mutability.into(), field.place));
         Operand::Move(pointer)
     }
 
@@ -643,19 +631,16 @@ impl<'tcx> DurableShimBuilder<'tcx> {
         let unresumed = VariantIdx::new(CoroutineArgs::UNRESUMED);
         let unresumed_place = tcx.mk_place_downcast_unnamed(coroutine, unresumed);
         // Whoever restores the future provides the references among its arguments.
-        let external_args = if tcx.coroutine_is_durable_pinned(self.coroutine_def_id) {
-            &tcx.durable_external_args(tcx.parent(self.coroutine_def_id))[..]
-        } else {
-            &[]
-        };
+        let external_upvars = tcx.coroutine_external_upvars(self.coroutine_def_id);
         let upvars = self.args.upvar_tys().iter().zip_eq(&layout.upvar_names).enumerate();
-        let upvars = upvars
-            .filter(|&(index, _)| !external_args.get(index).copied().unwrap_or(false))
-            .map(|(index, (ty, &name))| Field {
-                place: tcx.mk_place_field(unresumed_place, FieldIdx::new(index), ty),
-                ty,
-                name,
-                drop_flag: None,
+        let upvars =
+            upvars.filter(|&(index, _)| !external_upvars[index]).map(|(index, (ty, &name))| {
+                Field {
+                    place: tcx.mk_place_field(unresumed_place, FieldIdx::new(index), ty),
+                    ty,
+                    name,
+                    drop_flag: None,
+                }
             });
         let mut variants = vec![Variant {
             index: unresumed,

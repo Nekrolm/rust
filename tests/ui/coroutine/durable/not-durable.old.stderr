@@ -1,5 +1,5 @@
 error[E0277]: the trait bound `NotDurable: durable_rt::Durable` is not satisfied in `{async fn body of local()}`
-  --> $DIR/not-durable.rs:20:17
+  --> $DIR/not-durable.rs:18:17
    |
 LL |   async fn local() {
    |  _________________^-
@@ -18,7 +18,7 @@ help: within `{async fn body of local()}`, the trait `durable_rt::Durable` is no
 LL | struct NotDurable;
    | ^^^^^^^^^^^^^^^^^
 note: future does not implement `durable_rt::Durable` as this value is used across an await
-  --> $DIR/not-durable.rs:23:17
+  --> $DIR/not-durable.rs:21:17
    |
 LL |     let value = NotDurable;
    |         ----- has type `NotDurable` which does not implement `durable_rt::Durable`
@@ -26,7 +26,7 @@ LL |     yield_now().await;
    |                 ^^^^^ await occurs here, with `value` maybe used later
 
 error[E0277]: the trait bound `NotDurable: durable_rt::Durable` is not satisfied in `{async fn body of upvar()}`
-  --> $DIR/not-durable.rs:28:34
+  --> $DIR/not-durable.rs:26:34
    |
 LL |   async fn upvar(value: NotDurable) {
    |  __________________________________^-
@@ -43,40 +43,13 @@ help: within `{async fn body of upvar()}`, the trait `durable_rt::Durable` is no
 LL | struct NotDurable;
    | ^^^^^^^^^^^^^^^^^
 note: captured value does not implement `durable_rt::Durable`
-  --> $DIR/not-durable.rs:28:16
+  --> $DIR/not-durable.rs:26:16
    |
 LL | async fn upvar(value: NotDurable) {
    |                ^^^^^ has type `NotDurable` which does not implement `durable_rt::Durable`
 
-error[E0277]: the trait bound `&String: durable_rt::Durable` is not satisfied in `{async fn body of reference()}`
-  --> $DIR/not-durable.rs:34:35
-   |
-LL |   async fn reference(value: &String) {
-   |  ___________________________________^-
-   | |                                   |
-   | |                                   within `{async fn body of reference()}`, the trait `durable_rt::Durable` is not implemented for `&String`
-LL | |
-LL | |     yield_now().await;
-LL | |     drop(value.clone());
-LL | | }
-   | |_- within this `{async fn body of reference()}`
-   |
-help: the trait `durable_rt::Durable` is implemented for `String`
-  --> $DIR/auxiliary/durable_rt.rs:232:1
-   |
-LL | unsafe impl Durable for String {
-   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-note: future does not implement `durable_rt::Durable` as this value is used across an await
-  --> $DIR/not-durable.rs:36:17
-   |
-LL | async fn reference(value: &String) {
-   |                    ----- has type `&String` which does not implement `durable_rt::Durable`
-LL |
-LL |     yield_now().await;
-   |                 ^^^^^ await occurs here, with `value` maybe used later
-
 error[E0277]: the trait bound `impl Future<Output = ()>: durable_rt::Durable` is not satisfied in `{async fn body of awaits_other_future()}`
-  --> $DIR/not-durable.rs:41:31
+  --> $DIR/not-durable.rs:32:31
    |
 LL |   async fn awaits_other_future() {
    |  _______________________________^-
@@ -89,13 +62,13 @@ LL | | }
    | |_- within this `{async fn body of awaits_other_future()}`
    |
 note: future does not implement `durable_rt::Durable` as it awaits another future which does not implement `durable_rt::Durable`
-  --> $DIR/not-durable.rs:44:5
+  --> $DIR/not-durable.rs:35:5
    |
 LL |     other().await;
    |     ^^^^^^^ await occurs here on type `impl Future<Output = ()>`, which does not implement `durable_rt::Durable`
 
 error[E0277]: the trait bound `T: durable_rt::Durable` is not satisfied in `{async fn body of generic<T>()}`
-  --> $DIR/not-durable.rs:48:26
+  --> $DIR/not-durable.rs:39:26
    |
 LL |   async fn generic<T>(x: T) {
    |  __________________________^-
@@ -108,7 +81,7 @@ LL | | }
    | |_- within this `{async fn body of generic<T>()}`
    |
 note: future does not implement `durable_rt::Durable` as this value is used across an await
-  --> $DIR/not-durable.rs:50:17
+  --> $DIR/not-durable.rs:41:17
    |
 LL | async fn generic<T>(x: T) {
    |                     - has type `T` which does not implement `durable_rt::Durable`
@@ -120,40 +93,8 @@ help: consider restricting type parameter `T` with trait `Durable`
 LL | async fn generic<T: durable_rt::Durable>(x: T) {
    |                   +++++++++++++++++++++
 
-error[E0277]: the trait bound `&u32: durable_rt::Durable` is not satisfied in `{async fn body of address_of_static()}`
-  --> $DIR/not-durable.rs:57:29
-   |
-LL |   async fn address_of_static() {
-   |  _____________________________^-
-   | |                             |
-   | |                             within `{async fn body of address_of_static()}`, the trait `durable_rt::Durable` is not implemented for `&u32`
-LL | |
-LL | |     fn sum(x: &u32, (): ()) -> u32 {
-LL | |         *x
-LL | |     }
-LL | |     sum(&STATIC, yield_now().await);
-LL | | }
-   | |_- within this `{async fn body of address_of_static()}`
-   |
-help: the trait `durable_rt::Durable` is implemented for `u32`
-  --> $DIR/auxiliary/durable_rt.rs:203:9
-   |
-LL |         unsafe impl Durable for $ty {
-   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^
-...
-LL | impl_int!(u8 u32 u64 usize i32);
-   | ------------------------------- in this macro invocation
-note: future does not implement `durable_rt::Durable` as this value is used across an await
-  --> $DIR/not-durable.rs:62:30
-   |
-LL |     sum(&STATIC, yield_now().await);
-   |         -------              ^^^^^ await occurs here, with `&STATIC` maybe used later
-   |         |
-   |         has type `&u32` which does not implement `durable_rt::Durable`
-   = note: this error originates in the macro `impl_int` (in Nightly builds, run with -Z macro-backtrace for more info)
-
 error[E0277]: the trait bound `impl Future<Output = ()>: durable_rt::Durable` is not satisfied
-  --> $DIR/not-durable.rs:70:13
+  --> $DIR/not-durable.rs:50:13
    |
 LL |     durable(without_attribute());
    |     ------- ^^^^^^^^^^^^^^^^^^^ the trait `durable_rt::Durable` is not implemented for `impl Future<Output = ()>`
@@ -161,11 +102,11 @@ LL |     durable(without_attribute());
    |     required by a bound introduced by this call
    |
 note: required by a bound in `durable`
-  --> $DIR/not-durable.rs:67:15
+  --> $DIR/not-durable.rs:47:15
    |
 LL | fn durable<T: Durable>(_: T) {}
    |               ^^^^^^^ required by this bound in `durable`
 
-error: aborting due to 7 previous errors
+error: aborting due to 5 previous errors
 
 For more information about this error, try `rustc --explain E0277`.

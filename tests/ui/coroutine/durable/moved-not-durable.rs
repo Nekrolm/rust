@@ -61,13 +61,8 @@ async fn in_loop(count: u32) -> usize {
     len
 }
 
-// `Rc` is not stored, so this is `Send` as well.
-fn is_send<T: Send>(value: T) -> T {
-    value
-}
-
 fn main() {
-    assert_eq!(check_round_trips(|| is_send(borrowed_then_moved())), 1);
+    assert_eq!(check_round_trips(borrowed_then_moved), 1);
     assert_eq!(check_round_trips(destructured), 1);
     assert_eq!(check_round_trips(|| in_loop(3)), 5);
 }

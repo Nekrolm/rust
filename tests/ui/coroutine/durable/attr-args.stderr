@@ -1,5 +1,5 @@
 error[E0539]: malformed `durable` attribute input
-  --> $DIR/attr-args.rs:14:3
+  --> $DIR/attr-args.rs:8:3
    |
 LL | #[durable = "name"]
    |   ^^^^^^^^^^^^^^^^ expected a list or no arguments here
@@ -12,12 +12,9 @@ LL + #[durable]
 LL - #[durable = "name"]
 LL + #[durable(name = "...")]
    |
-LL - #[durable = "name"]
-LL + #[durable(pinned)]
-   |
 
 error[E0539]: malformed `durable` attribute input
-  --> $DIR/attr-args.rs:18:3
+  --> $DIR/attr-args.rs:12:3
    |
 LL | #[durable()]
    |   ^^^^^^^--
@@ -31,11 +28,9 @@ LL + #[durable]
    |
 LL | #[durable(name = "...")]
    |           ++++++++++++
-LL | #[durable(pinned)]
-   |           ++++++
 
 error[E0539]: malformed `durable` attribute input
-  --> $DIR/attr-args.rs:22:3
+  --> $DIR/attr-args.rs:16:3
    |
 LL | #[durable(name)]
    |   ^^^^^^^^----^
@@ -49,12 +44,9 @@ LL + #[durable]
    |
 LL | #[durable(name = "...")]
    |                +++++++
-LL - #[durable(name)]
-LL + #[durable(pinned)]
-   |
 
 error[E0539]: malformed `durable` attribute input
-  --> $DIR/attr-args.rs:26:3
+  --> $DIR/attr-args.rs:20:3
    |
 LL | #[durable(name = 1)]
    |   ^^^^^^^^^^^^^^^-^
@@ -69,12 +61,9 @@ LL + #[durable]
 LL - #[durable(name = 1)]
 LL + #[durable(name = "...")]
    |
-LL - #[durable(name = 1)]
-LL + #[durable(pinned)]
-   |
 
 error[E0539]: malformed `durable` attribute input
-  --> $DIR/attr-args.rs:30:3
+  --> $DIR/attr-args.rs:24:3
    |
 LL | #[durable(name = "")]
    |   ^^^^^^^^^^^^^^^--^
@@ -88,17 +77,14 @@ LL + #[durable]
    |
 LL | #[durable(name = "...")]
    |                   +++
-LL - #[durable(name = "")]
-LL + #[durable(pinned)]
-   |
 
 error[E0539]: malformed `durable` attribute input
-  --> $DIR/attr-args.rs:34:3
+  --> $DIR/attr-args.rs:28:3
    |
 LL | #[durable(path = "name")]
    |   ^^^^^^^^-------------^
    |           |
-   |           valid arguments are `name` or `pinned`
+   |           the only valid argument here is `name`
    |
 help: try changing it to one of the following valid forms of the attribute
    |
@@ -108,12 +94,9 @@ LL + #[durable]
 LL - #[durable(path = "name")]
 LL + #[durable(name = "...")]
    |
-LL - #[durable(path = "name")]
-LL + #[durable(pinned)]
-   |
 
 error[E0538]: malformed `durable` attribute input
-  --> $DIR/attr-args.rs:38:3
+  --> $DIR/attr-args.rs:32:3
    |
 LL | #[durable(name = "a", name = "b")]
    |   ^^^^^^^^^^^^^^^^^^^^----------^
@@ -128,51 +111,8 @@ LL + #[durable]
 LL - #[durable(name = "a", name = "b")]
 LL + #[durable(name = "...")]
    |
-LL - #[durable(name = "a", name = "b")]
-LL + #[durable(pinned)]
-   |
 
-error[E0538]: malformed `durable` attribute input
-  --> $DIR/attr-args.rs:42:3
-   |
-LL | #[durable(pinned, pinned)]
-   |   ^^^^^^^^^^^^^^^^------^
-   |                   |
-   |                   found `pinned` used as a key more than once
-   |
-help: try changing it to one of the following valid forms of the attribute
-   |
-LL - #[durable(pinned, pinned)]
-LL + #[durable]
-   |
-LL - #[durable(pinned, pinned)]
-LL + #[durable(name = "...")]
-   |
-LL - #[durable(pinned, pinned)]
-LL + #[durable(pinned)]
-   |
+error: aborting due to 7 previous errors
 
-error[E0565]: malformed `durable` attribute input
-  --> $DIR/attr-args.rs:46:3
-   |
-LL | #[durable(pinned = true)]
-   |   ^^^^^^^^^^^^^^^------^
-   |                  |
-   |                  didn't expect any arguments here
-   |
-help: try changing it to one of the following valid forms of the attribute
-   |
-LL - #[durable(pinned = true)]
-LL + #[durable]
-   |
-LL - #[durable(pinned = true)]
-LL + #[durable(name = "...")]
-   |
-LL - #[durable(pinned = true)]
-LL + #[durable(pinned)]
-   |
-
-error: aborting due to 9 previous errors
-
-Some errors have detailed explanations: E0538, E0539, E0565.
+Some errors have detailed explanations: E0538, E0539.
 For more information about an error, try `rustc --explain E0538`.

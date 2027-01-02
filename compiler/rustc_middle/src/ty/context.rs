@@ -1275,18 +1275,14 @@ impl<'tcx> TyCtxt<'tcx> {
     /// Returns the movability of the coroutine of `def_id`, or panics
     /// if given a `def_id` that is not a coroutine.
     pub fn coroutine_movability(self, def_id: DefId) -> hir::Movability {
-        if self.coroutine_is_durable(def_id) && !self.coroutine_is_durable_pinned(def_id) {
-            return hir::Movability::Movable;
-        }
         self.coroutine_kind(def_id).expect("expected a coroutine").movability()
     }
 
     /// Returns `true` if `def_id` is the coroutine of a `#[durable]` `async fn`, async block or async
     /// closure.
     ///
-    /// Such a coroutine is movable, unlike all other coroutines of async constructs. It implements
-    /// the `Durable` lang trait if everything that it stores does. For `#[durable(pinned)]` see
-    /// [`Self::coroutine_is_durable_pinned`].
+    /// Such a coroutine implements the `Durable` lang trait if everything that it stores does, apart
+    /// from references.
     pub fn coroutine_is_durable(self, def_id: DefId) -> bool {
         matches!(
             self.coroutine_kind(def_id),
@@ -1306,18 +1302,27 @@ impl<'tcx> TyCtxt<'tcx> {
         }
     }
 
-    /// Returns `true` if `def_id` is the coroutine of a `#[durable(pinned)] async fn`.
-    ///
-    /// It can hold references while it is suspended. So it is immovable, and it implements the
-    /// `DurablePinned` lang trait instead of `Durable`.
-    pub fn coroutine_is_durable_pinned(self, def_id: DefId) -> bool {
-        matches!(
-            self.coroutine_kind(def_id),
-            Some(hir::CoroutineKind::Desugared(
-                hir::CoroutineDesugaring::Async,
-                hir::CoroutineSource::Fn
-            ))
-        ) && find_attr!(self, self.parent(def_id), Durable { pinned: true, .. })
+    /// For each upvar of the durable coroutine `def_id` whether it is a reference from outside. See
+    /// the query [`TyCtxt::durable_external_args`].
+    pub fn coroutine_external_upvars(self, def_id: DefId) -> &'tcx [bool] {
+        match self.coroutine_kind(def_id) {
+            Some(hir::CoroutineKind::Desugared(_, hir::CoroutineSource::Fn)) => {
+                self.durable_external_args(self.parent(def_id))
+            }
+            _ => self.durable_external_args(def_id),
+        }
+    }
+
+    /// The value of `Durable::Refs` for the durable coroutine `def_id`. It does not depend on generic
+    /// arguments, as these cannot add references from outside.
+    pub fn durable_coroutine_refs_ty(self, def_id: DefId) -> Ty<'tcx> {
+        let item = if self.coroutine_external_upvars(def_id).contains(&true) {
+            LangItem::DurableRefsExternal
+        } else {
+            LangItem::DurableRefsOwned
+        };
+        let item = self.require_lang_item(item, self.def_span(def_id));
+        self.type_of(item).instantiate_identity().skip_norm_wip()
     }
 
     /// Returns `true` if the node pointed to by `def_id` is a coroutine for an async construct.

@@ -536,10 +536,28 @@ where
     }
 
     fn consider_builtin_durable_candidate(
-        _ecx: &mut EvalCtxt<'_, D>,
+        ecx: &mut EvalCtxt<'_, D>,
         goal: Goal<I, Self>,
     ) -> Result<Candidate<I>, NoSolutionOrRerunNonErased> {
-        panic!("`Durable` does not have an associated type: {:?}", goal);
+        let self_ty = goal.predicate.self_ty();
+        let ty::Coroutine(def_id, _) = self_ty.kind() else {
+            return Err(NoSolution.into());
+        };
+
+        // This depends on the types of the upvars, which are not known yet.
+        if let Some(cand) = ecx.try_stall_coroutine(self_ty) {
+            return cand;
+        }
+
+        let cx = ecx.cx();
+        if !cx.coroutine_is_durable(def_id) {
+            return Err(NoSolution.into());
+        }
+        let refs_ty = cx.durable_coroutine_refs_ty(def_id);
+        ecx.probe_builtin_trait_candidate(BuiltinImplSource::Misc).enter(|ecx| {
+            ecx.instantiate_select_assoc_candidate_term(goal, refs_ty.into())?;
+            ecx.evaluate_added_goals_and_make_canonical_response(Certainty::Yes)
+        })
     }
 
     fn consider_builtin_fn_ptr_trait_candidate(

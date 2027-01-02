@@ -1,44 +1,8 @@
-error[E0626]: borrow may still be in use when `async` block yields
-  --> $DIR/block-borrows.rs:12:22
-   |
-LL |     async move {
-   |     ---------- within this `async` block
-LL |         let borrow = &value;
-   |                      ^^^^^^
-LL |         other().await;
-   |                 ----- possible yield occurs here
-
-error[E0626]: borrow may still be in use when `async` closure body yields
-  --> $DIR/block-borrows.rs:23:22
-   |
-LL |       async move || {
-   |  ___________________-
-LL | |         let borrow = &value;
-   | |                      ^^^^^^
-LL | |         other().await;
-   | |                 ----- possible yield occurs here
-LL | |         drop(borrow);
-LL | |     };
-   | |_____- within this `async` closure body
-
-error[E0626]: borrow may still be in use when `async` closure body yields
-  --> $DIR/block-borrows.rs:29:22
-   |
-LL |       async move || {
-   |  ___________________-
-LL | |         let borrow = &number;
-   | |                      ^^^^^^^
-LL | |         other().await;
-   | |                 ----- possible yield occurs here
-LL | |         drop(borrow);
-LL | |     };
-   | |_____- within this `async` closure body
-
 error[E0382]: use of moved value: `closure`
-  --> $DIR/block-borrows.rs:40:10
+  --> $DIR/closure-moves-captures.rs:14:10
    |
 LL |     let closure = #[durable]
-   |         ------- move occurs because `closure` has type `{async closure@$DIR/block-borrows.rs:38:5: 38:18}`, which does not implement the `Copy` trait
+   |         ------- move occurs because `closure` has type `{async closure@$DIR/closure-moves-captures.rs:12:5: 12:18}`, which does not implement the `Copy` trait
 LL |     async move || value.len();
 LL |     drop(closure());
    |          --------- `closure` moved due to this method call
@@ -53,7 +17,7 @@ LL |     drop(closure.clone()());
    |                 ++++++++
 
 error[E0507]: cannot move out of `value`, a captured variable in an `AsyncFn` closure
-  --> $DIR/block-borrows.rs:45:21
+  --> $DIR/closure-moves-captures.rs:19:21
    |
 LL | fn requires_async_fn(value: String) {
    |                      -----  ------ move occurs because `value` has type `String`, which does not implement the `Copy` trait
@@ -67,12 +31,12 @@ LL |     call(#[durable] async move || value.len());
    |                     `value` is moved here
    |
 help: `AsyncFn` and `AsyncFnMut` closures require captured values to be able to be consumed multiple times, but `AsyncFnOnce` closures may consume them only once
-  --> $DIR/block-borrows.rs:44:21
+  --> $DIR/closure-moves-captures.rs:18:21
    |
 LL |     fn call(_: impl AsyncFn() -> usize) {}
    |                     ^^^^^^^^^^^^^^^^^^
 
-error: aborting due to 5 previous errors
+error: aborting due to 2 previous errors
 
-Some errors have detailed explanations: E0382, E0507, E0626.
+Some errors have detailed explanations: E0382, E0507.
 For more information about an error, try `rustc --explain E0382`.

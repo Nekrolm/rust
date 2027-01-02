@@ -274,13 +274,11 @@ language_item_table! {
     Durable,                 sym::durable,             durable_trait,              Target::Trait,          GenericRequirement::Exact(0);
     DurableSave,             sym::durable_save,        durable_save_fn,            Target::Method(MethodKind::Trait { body: false }), GenericRequirement::None;
     DurableRestore,          sym::durable_restore,     durable_restore_fn,         Target::Method(MethodKind::Trait { body: false }), GenericRequirement::None;
-    /// Implemented by the compiler for the futures of `#[durable(pinned)] async fn`, which may contain
-    /// references. The second one is for those that do not depend on references from outside.
-    DurablePinned,           sym::durable_pinned,      durable_pinned_trait,       Target::Trait,          GenericRequirement::Exact(0);
-    DurableOwned,            sym::durable_owned,       durable_owned_trait,        Target::Trait,          GenericRequirement::Exact(0);
-    DurablePinnedSave,       sym::durable_pinned_save, durable_pinned_save_fn,     Target::Method(MethodKind::Trait { body: false }), GenericRequirement::None;
-    DurablePinnedRestore,    sym::durable_pinned_restore, durable_pinned_restore_fn, Target::Method(MethodKind::Trait { body: false }), GenericRequirement::None;
-    DurablePinnedAttach,     sym::durable_pinned_attach, durable_pinned_attach_fn, Target::Method(MethodKind::Trait { body: false }), GenericRequirement::None;
+    DurableAttach,           sym::durable_attach,      durable_attach_fn,          Target::Method(MethodKind::Trait { body: false }), GenericRequirement::None;
+    /// Tells whether a future depends on references from outside. It is one of the two types below.
+    DurableRefs,             sym::durable_refs,        durable_refs,               Target::AssocTy(AssocCtxt::Trait), GenericRequirement::Exact(0);
+    DurableRefsOwned,        sym::durable_refs_owned,  durable_refs_owned,         Target::Struct,         GenericRequirement::None;
+    DurableRefsExternal,     sym::durable_refs_external, durable_refs_external,    Target::Struct,         GenericRequirement::None;
     DurableSaveHeader,            sym::durable_save_header,            durable_save_header_fn,             Target::Fn,             GenericRequirement::None;
     DurableSaveField,             sym::durable_save_field,             durable_save_field_fn,              Target::Fn,             GenericRequirement::None;
     DurableSaveMoved,             sym::durable_save_moved,             durable_save_moved_fn,              Target::Fn,             GenericRequirement::None;

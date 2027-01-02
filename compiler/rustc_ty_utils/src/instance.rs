@@ -288,27 +288,13 @@ fn resolve_associated_item<'tcx>(
                     return Ok(None);
                 }
                 match tcx.as_lang_item(trait_item_id) {
-                    Some(LangItem::DurableSave | LangItem::DurableRestore) => Some(Instance {
-                        def: ty::InstanceKind::Shim(ty::ShimKind::Durable(trait_item_id, self_ty)),
-                        args: rcvr_args,
-                    }),
-                    _ => bug!("unknown `Durable` item: {:?}", trait_item_id),
-                }
-            } else if tcx.is_lang_item(trait_ref.def_id, LangItem::DurablePinned) {
-                let self_ty = trait_ref.self_ty();
-                if !matches!(self_ty.kind(), ty::Coroutine(..)) {
-                    return Ok(None);
-                }
-                match tcx.as_lang_item(trait_item_id) {
                     Some(
-                        LangItem::DurablePinnedSave
-                        | LangItem::DurablePinnedRestore
-                        | LangItem::DurablePinnedAttach,
+                        LangItem::DurableSave | LangItem::DurableRestore | LangItem::DurableAttach,
                     ) => Some(Instance {
                         def: ty::InstanceKind::Shim(ty::ShimKind::Durable(trait_item_id, self_ty)),
                         args: rcvr_args,
                     }),
-                    _ => bug!("unknown `DurablePinned` item: {:?}", trait_item_id),
+                    _ => bug!("unknown `Durable` item: {:?}", trait_item_id),
                 }
             } else if tcx.is_lang_item(trait_ref.def_id, LangItem::FnPtrTrait) {
                 let self_ty = trait_ref.self_ty();

@@ -11,11 +11,11 @@ async fn greet(name: String) -> String {
 
 fn main() -> Result<(), durable::Error> {
     // Run until the first `.await`.
-    let mut task = greet("Dmitry".to_owned());
+    let mut task = Box::pin(greet("Dmitry".to_owned()));
     assert!(durable::poll_once(&mut task).is_pending());
 
     // The suspended function becomes bytes.
-    let bytes = durable::save(&task)?;
+    let bytes = durable::save(task.as_mut())?;
     drop(task);
     println!("saved {} bytes", bytes.len());
 

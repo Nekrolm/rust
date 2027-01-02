@@ -54,9 +54,17 @@ impl Iterator for RangeIter {
 }
 
 unsafe impl Durable for RangeIter {
-    fn save(&self, out: &mut dyn Sink) -> Result<(), Error> {
-        self.0.save(out)?;
-        self.1.save(out)
+    type Refs = Owned;
+
+    unsafe fn save(this: *const Self, out: &mut dyn Sink) -> Result<(), Error> {
+        unsafe {
+            Durable::save(&raw const (*this).0, out)?;
+            Durable::save(&raw const (*this).1, out)
+        }
+    }
+
+    unsafe fn attach(_: *mut Self) -> Result<(), Error> {
+        Ok(())
     }
 
     unsafe fn restore(slot: *mut Self, src: &mut dyn Source) -> Result<(), Error> {
@@ -68,7 +76,7 @@ unsafe impl Durable for RangeIter {
 }
 
 trait Ext: Sized {
-    type Assoc: Durable;
+    type Assoc: Durable<Refs = Owned>;
     fn assoc(self) -> Self::Assoc;
 }
 
@@ -80,7 +88,7 @@ impl Ext for u32 {
 }
 
 #[durable]
-async fn projection<T: Ext + Durable + Copy>(x: T) -> T::Assoc {
+async fn projection<T: Ext + Durable<Refs = Owned> + Copy>(x: T) -> T::Assoc {
     let assoc = x.assoc();
     yield_now().await;
     drop(assoc);
@@ -102,9 +110,9 @@ fn main() {
     assert_eq!(check_round_trips(|| durable_dep::twice("a".to_owned())), 1);
 
     // A future that has returned can be restored as well. It must not drop anything.
-    let mut future = nested("a".to_owned(), 0);
+    let mut future = Box::pin(nested("a".to_owned(), 0));
     assert_eq!(poll(&mut future), Poll::Ready("a: a 0".to_owned()));
-    let tokens = save(&future).unwrap();
+    let tokens = save(&mut future).unwrap();
     assert_eq!(tokens.len(), 2);
-    drop(restore(|| nested(String::new(), 0), tokens).unwrap());
+    drop(restore(nested(String::new(), 0), tokens).unwrap());
 }

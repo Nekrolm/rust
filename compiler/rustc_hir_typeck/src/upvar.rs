@@ -326,9 +326,9 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             && let parent_closure = self.tcx.hir_node(parent_hir_id).expect_closure()
         {
             // (3.) The coroutine is durable, so it must not borrow from anything. This is more than
-            // just a convenience: a by-move body is not borrow-checked on its own. If borrowck only
-            // saw a borrow of the parent closure, then it would miss that it is a self-borrow in the
-            // by-move body, where it must not be alive across an `.await` as the coroutine is movable.
+            // just a convenience: a borrow of the parent closure would be a reference from outside,
+            // which has to be provided again when the future is restored. In the by-move body it is a
+            // value that has to be saved instead.
             if self.tcx.coroutine_is_durable(closure_def_id.to_def_id()) {
                 if let hir::CaptureBy::Value { .. } = parent_closure.capture_clause {
                     capture_clause = parent_closure.capture_clause;

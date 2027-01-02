@@ -20,8 +20,8 @@ async fn panics(name: String) -> String {
 }
 
 fn main() {
-    let mut future = panics("a".to_owned());
+    let mut future = Box::pin(panics("a".to_owned()));
     assert!(poll(&mut future).is_pending());
     assert!(catch_unwind(AssertUnwindSafe(|| poll(&mut future))).is_err());
-    assert_eq!(save(&future), Err(Error::Panicked));
+    assert_eq!(save(&mut future), Err(Error::Panicked));
 }

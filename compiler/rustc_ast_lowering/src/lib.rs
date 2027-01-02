@@ -2221,11 +2221,11 @@ impl<'hir> LoweringContext<'_, 'hir> {
                         },
                     },
                 );
-                let durable_bounds = match coro.kind {
-                    CoroutineKind::Async => this.lower_durable_bounds(decl, opaque_ty_span),
-                    CoroutineKind::Gen | CoroutineKind::AsyncGen => Vec::new(),
+                let durable_bound = match coro.kind {
+                    CoroutineKind::Async => this.lower_durable_bound(decl, opaque_ty_span),
+                    CoroutineKind::Gen | CoroutineKind::AsyncGen => None,
                 };
-                this.arena.alloc_from_iter(std::iter::once(bound).chain(durable_bounds))
+                this.arena.alloc_from_iter(std::iter::once(bound).chain(durable_bound))
             },
         );
 
@@ -2233,42 +2233,45 @@ impl<'hir> LoweringContext<'_, 'hir> {
         hir::FnRetTy::Return(self.arena.alloc(opaque_ty))
     }
 
-    /// The bounds of the future that a `#[durable] async fn` returns: `Durable`, or `DurablePinned` and
-    /// possibly `DurableOwned` if it is `pinned`.
+    /// The bound of the future that a `#[durable] async fn` returns: `Durable<Refs = Owned>`, or only
+    /// `Durable` if it may get references from outside.
     ///
-    /// These are not auto traits, so they do not leak through the opaque type and callers can only
-    /// rely on them if they are explicit bounds. This makes `#[durable]` a promise which is checked
-    /// where the function is defined.
+    /// This is not an auto trait, so it does not leak through the opaque type and callers can only
+    /// rely on it if it is an explicit bound. This makes `#[durable]` a promise which is checked where
+    /// the function is defined.
     ///
     /// The crate that defines the lang traits is an ordinary library. There is no bound if it is not
     /// linked, as nothing could make use of it then.
-    fn lower_durable_bounds(&mut self, decl: &FnDecl, span: Span) -> Vec<hir::GenericBound<'hir>> {
-        let Some(&fn_attrs) = self.curr_owner.attrs.get(&hir::ItemLocalId::ZERO) else {
-            return Vec::new();
-        };
-        let traits = match find_attr!(fn_attrs, Durable { pinned, .. } => *pinned) {
-            None => &[][..],
-            Some(false) => &[LangItem::Durable],
-            Some(true) if self.may_have_reference_arguments(decl) => &[LangItem::DurablePinned],
-            Some(true) => &[LangItem::DurablePinned, LangItem::DurableOwned],
-        };
-        let traits = traits.iter().filter(|&&item| self.tcx.lang_items().get(item).is_some());
-        traits
-            .copied()
-            .collect::<Vec<_>>()
-            .into_iter()
-            .map(|item| {
-                hir::GenericBound::Trait(hir::PolyTraitRef {
-                    bound_generic_params: &[],
-                    modifiers: hir::TraitBoundModifiers::NONE,
-                    trait_ref: hir::TraitRef {
-                        path: self.make_lang_item_path(item, span, None),
-                        hir_ref_id: self.next_id(),
-                    },
-                    span,
-                })
+    fn lower_durable_bound(
+        &mut self,
+        decl: &FnDecl,
+        span: Span,
+    ) -> Option<hir::GenericBound<'hir>> {
+        let &fn_attrs = self.curr_owner.attrs.get(&hir::ItemLocalId::ZERO)?;
+        if !find_attr!(fn_attrs, Durable { .. }) {
+            return None;
+        }
+        self.tcx.lang_items().durable_trait()?;
+
+        let args = (!self.may_have_reference_arguments(decl)).then(|| {
+            let owned = self.make_lang_item_qpath(LangItem::DurableRefsOwned, span, None);
+            let owned = self.arena.alloc(self.ty(span, hir::TyKind::Path(owned)));
+            &*self.arena.alloc(hir::GenericArgs {
+                args: &[],
+                constraints: arena_vec![self; self.assoc_ty_binding(sym::Refs, span, owned)],
+                parenthesized: hir::GenericArgsParentheses::No,
+                span_ext: DUMMY_SP,
             })
-            .collect()
+        });
+        Some(hir::GenericBound::Trait(hir::PolyTraitRef {
+            bound_generic_params: &[],
+            modifiers: hir::TraitBoundModifiers::NONE,
+            trait_ref: hir::TraitRef {
+                path: self.make_lang_item_path(LangItem::Durable, span, args),
+                hir_ref_id: self.next_id(),
+            },
+            span,
+        }))
     }
 
     /// Whether the arguments of a function could contain references, as far as its signature tells.

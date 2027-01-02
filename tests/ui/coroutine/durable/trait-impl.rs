@@ -27,7 +27,7 @@ async fn nested(name: String) -> String {
 }
 
 #[durable]
-async fn generic<T: Durable>(x: T) -> T {
+async fn generic<T: Durable<Refs = Owned>>(x: T) -> T {
     yield_now().await;
     x
 }
@@ -47,7 +47,7 @@ async fn not_stored() -> u32 {
 
 fn durable<T: Durable>(_: T) {}
 
-fn generic_caller<T: Durable>(x: T) {
+fn generic_caller<T: Durable<Refs = Owned>>(x: T) {
     durable(generic(generic(x)));
 }
 

@@ -1,4 +1,4 @@
-// A `#[durable(pinned)]` future can hold references to its own variables while it is suspended.
+// A `#[durable]` future can hold references to its own variables while it is suspended.
 //@ edition: 2024
 //@ aux-build: durable_rt.rs
 //@ revisions: old next opt
@@ -21,7 +21,7 @@ async fn number(x: u32) -> u32 {
 }
 
 // The receiver is borrowed before the argument is evaluated.
-#[durable(pinned)]
+#[durable]
 async fn receiver() -> Vec<u32> {
     let mut v = vec![1];
     v.push(number(2).await);
@@ -35,10 +35,18 @@ struct Pair {
 }
 
 unsafe impl Durable for Pair {
-    fn save(&self, out: &mut dyn Sink) -> Result<(), Error> {
-        self.a.save(out)?;
-        self.b.0.save(out)?;
-        self.b.1.save(out)
+    type Refs = Owned;
+
+    unsafe fn save(this: *const Self, out: &mut dyn Sink) -> Result<(), Error> {
+        unsafe {
+            Durable::save(&raw const (*this).a, out)?;
+            Durable::save(&raw const (*this).b.0, out)?;
+            Durable::save(&raw const *(*this).b.1, out)
+        }
+    }
+
+    unsafe fn attach(_: *mut Self) -> Result<(), Error> {
+        Ok(())
     }
 
     unsafe fn restore(slot: *mut Self, src: &mut dyn Source) -> Result<(), Error> {
@@ -52,7 +60,7 @@ unsafe impl Durable for Pair {
     }
 }
 
-#[durable(pinned)]
+#[durable]
 async fn projections(a: String) -> String {
     let pair = Pair { a, b: (1, Box::new([2, 3])) };
     let first = &pair.a;
@@ -65,7 +73,7 @@ async fn projections(a: String) -> String {
     result + first
 }
 
-#[durable(pinned)]
+#[durable]
 async fn enums(value: Option<Result<String, u32>>) -> String {
     match &value {
         Some(Ok(text)) => {
@@ -81,7 +89,7 @@ async fn enums(value: Option<Result<String, u32>>) -> String {
 }
 
 // The place is the one at the time of the borrow.
-#[durable(pinned)]
+#[durable]
 async fn reassigned() -> (u32, u32) {
     let mut a = 1;
     let mut b = 2;
@@ -95,7 +103,7 @@ async fn reassigned() -> (u32, u32) {
     (a, b)
 }
 
-#[durable(pinned)]
+#[durable]
 async fn reference_to_reference() -> u32 {
     let x = 5;
     let r = &x;
@@ -104,7 +112,7 @@ async fn reference_to_reference() -> u32 {
     **rr
 }
 
-#[durable(pinned)]
+#[durable]
 async fn constants(short: bool) -> String {
     static TABLE: [u32; 3] = [1, 2, 3];
     let prefix = if short { "a" } else { "b" }.to_owned();
@@ -115,7 +123,7 @@ async fn constants(short: bool) -> String {
     format!("{prefix} {text} {slice:?} {table:?}")
 }
 
-#[durable(pinned)]
+#[durable]
 async fn coercions() -> String {
     let array = [1, 2, 3];
     let slice: &[u32] = &array;
@@ -125,7 +133,7 @@ async fn coercions() -> String {
 }
 
 // `text` is not needed anymore, so it does not matter that it was borrowed.
-#[durable(pinned)]
+#[durable]
 async fn dead_borrow() -> usize {
     struct NotDurable(&'static str);
 
@@ -135,7 +143,7 @@ async fn dead_borrow() -> usize {
     len
 }
 
-#[durable(pinned)]
+#[durable]
 async fn conditional(flag: bool) -> String {
     let text = "a".to_owned();
     let other = "b".to_owned();
@@ -147,7 +155,7 @@ async fn conditional(flag: bool) -> String {
     r.clone()
 }
 
-#[durable(pinned)]
+#[durable]
 async fn in_loop(count: u32) -> Vec<u32> {
     let mut result = Vec::new();
     let mut i = 0;
@@ -159,8 +167,8 @@ async fn in_loop(count: u32) -> Vec<u32> {
     result
 }
 
-#[durable(pinned)]
-async fn generic<T: Durable + Clone>(value: T) -> (T, T) {
+#[durable]
+async fn generic<T: Durable<Refs = Owned> + Clone>(value: T) -> (T, T) {
     let pair = (value.clone(), value);
     let r = &pair.1;
     yield_now().await;
@@ -169,19 +177,19 @@ async fn generic<T: Durable + Clone>(value: T) -> (T, T) {
 }
 
 fn main() {
-    assert_eq!(check_pinned_round_trips(receiver), 2);
-    assert_eq!(check_pinned_round_trips(|| projections("a".to_owned())), 2);
+    assert_eq!(check_round_trips(receiver), 2);
+    assert_eq!(check_round_trips(|| projections("a".to_owned())), 2);
     for value in [Some(Ok("a".to_owned())), Some(Err(4))] {
-        assert_eq!(check_pinned_round_trips(|| enums(value.clone())), 1);
+        assert_eq!(check_round_trips(|| enums(value.clone())), 1);
     }
-    assert_eq!(check_pinned_round_trips(|| enums(None)), 0);
-    assert_eq!(check_pinned_round_trips(reassigned), 2);
-    assert_eq!(check_pinned_round_trips(reference_to_reference), 1);
-    assert_eq!(check_pinned_round_trips(|| constants(true)), 1);
-    assert_eq!(check_pinned_round_trips(coercions), 1);
-    assert_eq!(check_pinned_round_trips(dead_borrow), 1);
-    assert_eq!(check_pinned_round_trips(|| conditional(false)), 1);
-    assert_eq!(check_pinned_round_trips(|| conditional(true)), 1);
-    assert_eq!(check_pinned_round_trips(|| in_loop(3)), 3);
-    assert_eq!(check_pinned_round_trips(|| generic("a".to_owned())), 1);
+    assert_eq!(check_round_trips(|| enums(None)), 0);
+    assert_eq!(check_round_trips(reassigned), 2);
+    assert_eq!(check_round_trips(reference_to_reference), 1);
+    assert_eq!(check_round_trips(|| constants(true)), 1);
+    assert_eq!(check_round_trips(coercions), 1);
+    assert_eq!(check_round_trips(dead_borrow), 1);
+    assert_eq!(check_round_trips(|| conditional(false)), 1);
+    assert_eq!(check_round_trips(|| conditional(true)), 1);
+    assert_eq!(check_round_trips(|| in_loop(3)), 3);
+    assert_eq!(check_round_trips(|| generic("a".to_owned())), 1);
 }

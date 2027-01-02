@@ -401,19 +401,13 @@ pub trait Interner:
 
     fn coroutine_movability(self, def_id: Self::CoroutineId) -> Movability;
 
-    /// Whether this is the coroutine of a `#[durable] async fn`.
+    /// Whether this is the coroutine of a `#[durable]` `async fn`, async block or async closure.
     fn coroutine_is_durable(self, _def_id: Self::CoroutineId) -> bool {
         false
     }
 
-    /// Whether this is the coroutine of a `#[durable(pinned)] async fn`.
-    fn coroutine_is_durable_pinned(self, def_id: Self::CoroutineId) -> bool {
-        self.coroutine_is_durable(def_id)
-            && matches!(self.coroutine_movability(def_id), Movability::Static)
-    }
-
-    /// The types which have to be `DurablePinned` for this coroutine to be `DurablePinned`, if
-    /// `coroutine_is_durable_pinned` holds for it.
+    /// The types which have to be `Durable` for this coroutine to be `Durable`, if it is one of a
+    /// `#[durable]` item.
     fn coroutine_durable_types(
         self,
         _def_id: Self::CoroutineId,
@@ -421,8 +415,8 @@ pub trait Interner:
         unimplemented!("durable coroutines are not supported")
     }
 
-    /// Whether the coroutine of a `#[durable(pinned)] async fn` has no references as arguments.
-    fn durable_coroutine_is_owned(self, _def_id: Self::CoroutineId) -> bool {
+    /// The associated type `Durable::Refs` of a durable coroutine.
+    fn durable_coroutine_refs_ty(self, _def_id: Self::CoroutineId) -> Self::Ty {
         unimplemented!("durable coroutines are not supported")
     }
 

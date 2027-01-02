@@ -40,8 +40,14 @@ impl Drop for Tracked {
 }
 
 unsafe impl Durable for Tracked {
-    fn save(&self, out: &mut dyn Sink) -> Result<(), Error> {
-        self.0.save(out)
+    type Refs = Owned;
+
+    unsafe fn save(this: *const Self, out: &mut dyn Sink) -> Result<(), Error> {
+        unsafe { Durable::save(&raw const (*this).0, out) }
+    }
+
+    unsafe fn attach(_: *mut Self) -> Result<(), Error> {
+        Ok(())
     }
 
     unsafe fn restore(slot: *mut Self, src: &mut dyn Source) -> Result<(), Error> {
@@ -79,17 +85,17 @@ async fn outer(a: Tracked, b: Tracked, consume: bool) {
     drop(c);
 }
 
-fn make(consume: bool) -> impl Future<Output = ()> + Durable + Unpin {
+fn make(consume: bool) -> impl Future<Output = ()> + Durable {
     outer(Tracked::new(0), Tracked::new(1), consume)
 }
 
 fn test(consume: bool, polls: usize, expected: &[u32]) {
-    let mut future = make(consume);
+    let mut future = Box::pin(make(consume));
     for _ in 0..polls {
         assert!(poll(&mut future).is_pending());
     }
     assert_eq!(alive(), expected);
-    let tokens = save(&future).unwrap();
+    let tokens = save(&mut future).unwrap();
     assert_eq!(alive(), expected);
     drop(future);
     assert_eq!(alive(), []);
@@ -97,26 +103,26 @@ fn test(consume: bool, polls: usize, expected: &[u32]) {
     let like = || make(consume);
 
     // Dropped right away.
-    let future = restore(like, tokens.clone()).unwrap();
+    let future = restore(like(), tokens.clone()).unwrap();
     assert_eq!(alive(), expected);
     drop(future);
     assert_eq!(alive(), []);
 
     // Completed.
-    let future = restore(like, tokens.clone()).unwrap();
+    let future = restore(like(), tokens.clone()).unwrap();
     finish(future);
     assert_eq!(alive(), []);
 
     // Cut off anywhere.
     for len in 0..tokens.len() {
-        assert!(restore(like, tokens[..len].to_vec()).is_err());
+        assert!(restore(like(), tokens[..len].to_vec()).is_err());
         assert_eq!(alive(), []);
     }
 
     // Panicking anywhere.
     for &id in expected {
         PANIC_ON_RESTORE.set(Some(id));
-        assert!(catch_unwind(AssertUnwindSafe(|| restore(like, tokens.clone()))).is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| restore(like(), tokens.clone()))).is_err());
         PANIC_ON_RESTORE.set(None);
         assert_eq!(alive(), []);
     }
@@ -137,14 +143,14 @@ fn test_contents_moved() {
     let make = || contents_moved(Some(Tracked::new(0)), (Tracked::new(1), Tracked::new(2)));
     for (polls, expected) in [(0, &[0, 1, 2][..]), (1, &[0, 1, 2, 3]), (2, &[1, 2, 3])] {
         for finish_it in [false, true] {
-            let mut future = make();
+            let mut future = Box::pin(make());
             for _ in 0..polls {
                 assert!(poll(&mut future).is_pending());
             }
-            let tokens = save(&future).unwrap();
+            let tokens = save(&mut future).unwrap();
             drop(future);
             assert_eq!(alive(), []);
-            let future = restore(make, tokens).unwrap();
+            let future = restore(make(), tokens).unwrap();
             assert_eq!(alive(), expected);
             if finish_it {
                 finish(future);
@@ -194,14 +200,14 @@ fn test_contents_maybe_moved() {
             contents_maybe_moved(Some(Tracked::new(0)), pair, take, panics)
         };
         for finish_it in [false, true] {
-            let mut future = make();
+            let mut future = Box::pin(make());
             for _ in 0..polls {
                 assert!(poll(&mut future).is_pending());
             }
-            let tokens = save(&future).unwrap();
+            let tokens = save(&mut future).unwrap();
             drop(future);
             assert_eq!(alive(), []);
-            let future = restore(make, tokens).unwrap();
+            let future = restore(make(), tokens).unwrap();
             assert_eq!(alive(), expected);
             if finish_it {
                 let result = catch_unwind(AssertUnwindSafe(|| finish(future)));

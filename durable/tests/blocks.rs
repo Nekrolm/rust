@@ -2,11 +2,12 @@
 
 #![feature(durable_coroutines, stmt_expr_attributes)]
 
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::task::{Context, Poll};
 
 use durable::{
-    Durable, Error, block_on, join_all, poll_once, restore_compatible_like, restore_like, save,
+    Durable, Error, Owned, block_on, join_all, poll_once, restore_compatible_like, restore_like,
+    save,
 };
 use serde::{Deserialize, Serialize};
 
@@ -30,9 +31,10 @@ impl Future for Pause {
     }
 }
 
-fn snapshot<F: Future + Durable + Unpin>(mut future: F) -> Vec<u8> {
+fn snapshot<F: Future + Durable>(future: F) -> Vec<u8> {
+    let mut future = pin!(future);
     assert!(poll_once(&mut future).is_pending());
-    save(&future).unwrap()
+    save(future).unwrap()
 }
 
 #[test]
@@ -87,7 +89,7 @@ fn many_blocks() {
 
 // The name of a generic function must not contain the location of a block in the source.
 #[durable]
-async fn twice<F: Future<Output = u32> + Durable + Unpin>(future: F) -> u32 {
+async fn twice<F: Future<Output = u32> + Durable<Refs = Owned>>(future: F) -> u32 {
     future.await * 2
 }
 
@@ -112,7 +114,7 @@ fn block_as_generic_argument() {
 mod v1 {
     use super::*;
 
-    pub fn named(x: u32) -> impl Future<Output = u32> + Durable + Unpin {
+    pub fn named(x: u32) -> impl Future<Output = u32> + Durable<Refs = Owned> {
         #[durable(name = "named")]
         async move {
             pause().await;
@@ -124,7 +126,7 @@ mod v1 {
 mod v2 {
     use super::*;
 
-    pub fn named(x: u32) -> impl Future<Output = u32> + Durable + Unpin {
+    pub fn named(x: u32) -> impl Future<Output = u32> + Durable<Refs = Owned> {
         #[durable(name = "named")]
         async move {
             pause().await;

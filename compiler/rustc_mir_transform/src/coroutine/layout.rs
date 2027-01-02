@@ -338,9 +338,8 @@ impl StorageConflictVisitor<'_> {
     }
 }
 
-#[tracing::instrument(level = "trace", skip(tcx, liveness, body))]
+#[tracing::instrument(level = "trace", skip(liveness, body))]
 pub(super) fn compute_layout<'tcx>(
-    tcx: TyCtxt<'tcx>,
     liveness: LivenessInfo,
     body: &Body<'tcx>,
 ) -> (
@@ -355,12 +354,6 @@ pub(super) fn compute_layout<'tcx>(
         storage_conflicts,
         storage_liveness,
     } = liveness;
-
-    // Everything that a durable coroutine stores is saved, including addresses of statics. They must
-    // not escape the check that they are `Durable`. If it is pinned then they are handled like other
-    // references.
-    let ignore_static_refs = !tcx.coroutine_is_durable(body.source.def_id())
-        || tcx.coroutine_is_durable_pinned(body.source.def_id());
 
     // Gather live local types.
     let mut tys: IndexVec<CoroutineSavedLocal, CoroutineSavedTy<'_>> = saved_locals
@@ -378,7 +371,7 @@ pub(super) fn compute_layout<'tcx>(
                 // Do not include raw pointers created from accessing `static` items, as those could
                 // well be re-created by another access to the same static.
                 ClearCrossCrate::Set(LocalInfo::StaticRef { is_thread_local, .. }) => {
-                    !is_thread_local && ignore_static_refs
+                    !is_thread_local
                 }
                 // Fake borrows are only read by fake reads, so do not have any reality in
                 // post-analysis MIR.
@@ -490,11 +483,9 @@ pub(crate) fn mir_coroutine_witnesses<'tcx>(
     // Extract locals which are live across suspension point into `layout`
     // `remap` gives a mapping from local indices onto coroutine struct indices
     // `storage_liveness` tells us which locals have live storage at suspension points
-    let (remap, mut coroutine_layout, _) = compute_layout(tcx, liveness_info, body);
-    if tcx.coroutine_is_durable_pinned(def_id.to_def_id()) {
+    let (remap, mut coroutine_layout, _) = compute_layout(liveness_info, body);
+    if tcx.coroutine_is_durable(def_id.to_def_id()) {
         super::durable::ignore_references(tcx, body, &remap, &mut coroutine_layout);
-    } else if tcx.coroutine_is_durable(def_id.to_def_id()) {
-        super::durable::ignore_moved_locals(tcx, body, &remap, &mut coroutine_layout);
     }
 
     check_suspend_tys(tcx, &coroutine_layout, body);

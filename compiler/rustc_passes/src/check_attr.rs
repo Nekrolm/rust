@@ -182,8 +182,8 @@ impl<'tcx> CheckAttrVisitor<'tcx> {
                 self.check_proc_macro(hir_id, target, ProcMacroKind::Derive)
             }
             AttributeKind::MayDangle(attr_span) => self.check_may_dangle(hir_id, *attr_span),
-            AttributeKind::Durable { span: attr_span, pinned, .. } => {
-                self.check_durable(*attr_span, *pinned, span, hir_id, target)
+            AttributeKind::Durable { span: attr_span, .. } => {
+                self.check_durable(*attr_span, span, hir_id, target)
             }
             AttributeKind::Doc(attr) => self.check_doc_attrs(attr, hir_id, target),
             AttributeKind::EiiImpl(eii_impl) => self.check_eii_impl(eii_impl),
@@ -766,14 +766,7 @@ impl<'tcx> CheckAttrVisitor<'tcx> {
     }
 
     /// Checks that `#[durable]` is applied to an `async fn`, an async block or an async closure.
-    fn check_durable(
-        &self,
-        attr_span: Span,
-        pinned: bool,
-        span: Span,
-        hir_id: HirId,
-        target: Target,
-    ) {
+    fn check_durable(&self, attr_span: Span, span: Span, hir_id: HirId, target: Target) {
         let is_async = match target {
             Target::Fn | Target::Method(_) => self.tcx.asyncness(hir_id.owner).is_async(),
             Target::Closure => matches!(
@@ -788,8 +781,6 @@ impl<'tcx> CheckAttrVisitor<'tcx> {
         };
         if !is_async {
             self.dcx().emit_err(diagnostics::DurableNotAsync { attr_span, span });
-        } else if pinned && target == Target::Closure {
-            self.dcx().emit_err(diagnostics::DurablePinnedNotFn { attr_span, span });
         }
     }
 

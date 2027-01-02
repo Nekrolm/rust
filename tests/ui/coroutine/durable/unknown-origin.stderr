@@ -1,5 +1,5 @@
-error: `&u32` cannot be restored in a `#[durable(pinned)]` future
-  --> $DIR/pinned-unknown-origin.rs:17:9
+error: `&u32` cannot be restored in a `#[durable]` future
+  --> $DIR/unknown-origin.rs:17:9
    |
 LL |     let mut r = &x;
    |         ^^^^^ this has a value when the future is suspended
@@ -11,8 +11,8 @@ LL |     yield_now().await;
    |
    = note: references are not saved, but borrowed again. This needs to be a place in a variable of the future, in something that one of its arguments refers to, or a constant
 
-error: `&u32` cannot be restored in a `#[durable(pinned)]` future
-  --> $DIR/pinned-unknown-origin.rs:18:9
+error: `&u32` cannot be restored in a `#[durable]` future
+  --> $DIR/unknown-origin.rs:18:9
    |
 LL |     let mut q = &y;
    |         ^^^^^ this has a value when the future is suspended
@@ -23,8 +23,8 @@ LL |     yield_now().await;
    |
    = note: references are not saved, but borrowed again. This needs to be a place in a variable of the future, in something that one of its arguments refers to, or a constant
 
-error: `&u32` cannot be restored in a `#[durable(pinned)]` future
-  --> $DIR/pinned-unknown-origin.rs:26:9
+error: `&u32` cannot be restored in a `#[durable]` future
+  --> $DIR/unknown-origin.rs:26:9
    |
 LL |     let first = &v[0];
    |         ^^^^^     --- it is not known what this call returns a reference to
@@ -35,8 +35,8 @@ LL |     yield_now().await;
    |
    = note: references are not saved, but borrowed again. This needs to be a place in a variable of the future, in something that one of its arguments refers to, or a constant
 
-error: `&u32` cannot be restored in a `#[durable(pinned)]` future
-  --> $DIR/pinned-unknown-origin.rs:33:9
+error: `&u32` cannot be restored in a `#[durable]` future
+  --> $DIR/unknown-origin.rs:33:9
    |
 LL |     let element = &v[i];
    |         ^^^^^^^   ----- the index may be a different one later
@@ -47,8 +47,8 @@ LL |     yield_now().await;
    |
    = note: references are not saved, but borrowed again. This needs to be a place in a variable of the future, in something that one of its arguments refers to, or a constant
 
-error: `std::slice::Iter<'_, u32>` cannot be restored in a `#[durable(pinned)]` future
-  --> $DIR/pinned-unknown-origin.rs:41:14
+error: `std::slice::Iter<'_, u32>` cannot be restored in a `#[durable]` future
+  --> $DIR/unknown-origin.rs:41:14
    |
 LL |     for x in v.iter() {
    |              ^^^^^^^^
@@ -61,8 +61,8 @@ LL |         yield_now().await;
    |
    = note: references are not saved, but borrowed again. This needs to be a place in a variable of the future, in something that one of its arguments refers to, or a constant
 
-error: `&u32` cannot be restored in a `#[durable(pinned)]` future
-  --> $DIR/pinned-unknown-origin.rs:41:9
+error: `&u32` cannot be restored in a `#[durable]` future
+  --> $DIR/unknown-origin.rs:41:9
    |
 LL |     for x in v.iter() {
    |         ^    -------- it is not known what this call returns a reference to
@@ -74,8 +74,8 @@ LL |         yield_now().await;
    |
    = note: references are not saved, but borrowed again. This needs to be a place in a variable of the future, in something that one of its arguments refers to, or a constant
 
-error: `Option<&u32>` cannot be restored in a `#[durable(pinned)]` future
-  --> $DIR/pinned-unknown-origin.rs:52:9
+error: `Option<&u32>` cannot be restored in a `#[durable]` future
+  --> $DIR/unknown-origin.rs:52:9
    |
 LL |     let last = v.last();
    |         ^^^^     ------ it is not known what this call returns a reference to
@@ -86,8 +86,8 @@ LL |     yield_now().await;
    |
    = note: references are not saved, but borrowed again. This needs to be a place in a variable of the future, in something that one of its arguments refers to, or a constant
 
-error: `&u32` cannot be restored in a `#[durable(pinned)]` future
-  --> $DIR/pinned-unknown-origin.rs:60:9
+error: `&u32` cannot be restored in a `#[durable]` future
+  --> $DIR/unknown-origin.rs:60:9
    |
 LL |     let r = if flag { &x } else { &y };
    |         ^ this has a value when the future is suspended
@@ -97,8 +97,8 @@ LL |     yield_now().await;
    = note: references are not saved, but borrowed again. This needs to be a place in a variable of the future, in something that one of its arguments refers to, or a constant
    = note: which place it refers to depends on control flow
 
-error: `&u32` cannot be restored in a `#[durable(pinned)]` future
-  --> $DIR/pinned-unknown-origin.rs:68:9
+error: `&u32` cannot be restored in a `#[durable]` future
+  --> $DIR/unknown-origin.rs:68:9
    |
 LL |     let r = item.0;
    |         ^   ------ this reference is read from a place that may have changed since
@@ -110,8 +110,8 @@ LL |     yield_now().await;
    |
    = note: references are not saved, but borrowed again. This needs to be a place in a variable of the future, in something that one of its arguments refers to, or a constant
 
-error: `*const u32` cannot be restored in a `#[durable(pinned)]` future
-  --> $DIR/pinned-unknown-origin.rs:76:9
+error: `*const u32` cannot be restored in a `#[durable]` future
+  --> $DIR/unknown-origin.rs:76:9
    |
 LL |     let p = &raw const x;
    |         ^   ------------ references that are part of another value are not supported
@@ -122,8 +122,8 @@ LL |     yield_now().await;
    |
    = note: references are not saved, but borrowed again. This needs to be a place in a variable of the future, in something that one of its arguments refers to, or a constant
 
-error: `std::pin::PinMacroHelper<{async fn body of by_ref()}>` cannot be restored in a `#[durable(pinned)]` future
-  --> $DIR/pinned-unknown-origin.rs:90:18
+error: `std::pin::PinMacroHelper<{async fn body of by_ref()}>` cannot be restored in a `#[durable]` future
+  --> $DIR/unknown-origin.rs:90:18
    |
 LL |     let future = pin!(by_ref(&x));
    |                  ^^^^^^^^^^^^^^^^
@@ -136,8 +136,8 @@ LL |     future.await
    |
    = note: references are not saved, but borrowed again. This needs to be a place in a variable of the future, in something that one of its arguments refers to, or a constant
 
-error: `Pin<&mut {async fn body of by_ref()}>` cannot be restored in a `#[durable(pinned)]` future
-  --> $DIR/pinned-unknown-origin.rs:92:5
+error: `Pin<&mut {async fn body of by_ref()}>` cannot be restored in a `#[durable]` future
+  --> $DIR/unknown-origin.rs:92:5
    |
 LL |     let future = pin!(by_ref(&x));
    |                  ---------------- it is not known what this call returns a reference to

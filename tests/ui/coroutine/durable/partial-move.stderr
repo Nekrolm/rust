@@ -1,5 +1,5 @@
 error: `#[durable]` future cannot hold a partially moved value while it is suspended
-  --> $DIR/partial-move.rs:25:26
+  --> $DIR/partial-move.rs:33:26
    |
 LL | async fn partially_moved(pair: Pair) {
    |                          ^^^^ this value may be partially moved when the future is suspended
@@ -10,7 +10,7 @@ LL |     yield_now().await;
    = note: the future can only be saved if each value it holds is either intact or moved as a whole
 
 error: `#[durable]` future cannot hold a partially moved value while it is suspended
-  --> $DIR/partial-move.rs:32:32
+  --> $DIR/partial-move.rs:40:32
    |
 LL | async fn maybe_partially_moved(pair: Pair, c: bool) -> String {
    |                                ^^^^ this value may be partially moved when the future is suspended
@@ -21,7 +21,7 @@ LL |     yield_now().await;
    = note: the future can only be saved if each value it holds is either intact or moved as a whole
 
 error: `#[durable]` future cannot hold a partially moved value while it is suspended
-  --> $DIR/partial-move.rs:43:23
+  --> $DIR/partial-move.rs:51:23
    |
 LL | async fn rest_is_used(pair: (String, u32)) -> u32 {
    |                       ^^^^ this value may be partially moved when the future is suspended
@@ -32,7 +32,7 @@ LL |     yield_now().await;
    = note: the future can only be saved if each value it holds is either intact or moved as a whole
 
 error: `#[durable]` future cannot hold a partially moved value while it is suspended
-  --> $DIR/partial-move.rs:52:27
+  --> $DIR/partial-move.rs:60:27
    |
 LL | async fn maybe_one_of_two(pair: (String, String), which: u32) {
    |                           ^^^^ this value may be partially moved when the future is suspended
@@ -43,7 +43,7 @@ LL |     yield_now().await;
    = note: the future can only be saved if each value it holds is either intact or moved as a whole
 
 error: `#[durable]` future cannot hold a partially moved value while it is suspended
-  --> $DIR/partial-move.rs:64:22
+  --> $DIR/partial-move.rs:72:22
    |
 LL | async fn other_field(pair: (Option<String>, Option<String>)) {
    |                      ^^^^ this value may be partially moved when the future is suspended

@@ -1,5 +1,4 @@
-// A guard must not change the scrutinee, even if it contains an `.await`. And bindings in a guard
-// are real borrows, unlike the one of the scrutinee.
+// A guard must not change the scrutinee, even if it contains an `.await`.
 //@ edition: 2024
 
 #![feature(durable_coroutines)]
@@ -21,15 +20,6 @@ async fn assign(mut value: Option<u32>) -> u32 {
             1
         }
         _ => 2,
-    }
-}
-
-#[durable]
-async fn binding(value: Option<String>) -> String {
-    match value {
-        Some(text) if check(0).await && text.is_empty() => text,
-        //~^ ERROR borrow may still be in use when `async` fn body yields
-        _ => String::new(),
     }
 }
 

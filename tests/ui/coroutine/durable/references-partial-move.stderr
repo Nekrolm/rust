@@ -1,5 +1,5 @@
-error: `#[durable(pinned)]` future cannot hold a reference to a value that is partially moved
-  --> $DIR/pinned-partial-move.rs:12:18
+error: `#[durable]` future cannot hold a reference to a value that is partially moved
+  --> $DIR/references-partial-move.rs:12:18
    |
 LL | async fn partial(pair: (u32, String)) -> u32 {
    |                  ^^^^ parts of this value may be moved when the future is suspended

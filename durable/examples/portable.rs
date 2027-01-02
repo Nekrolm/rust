@@ -82,7 +82,7 @@ struct Shop {
 }
 
 impl Shop {
-    #[durable(pinned)]
+    #[durable]
     async fn add(&self, items: &mut Vec<Item>, name: &String) -> u64 {
         let item = price(name.clone()).await;
         items.push(Item { price: item.price * self.factor, ..item });
@@ -91,7 +91,7 @@ impl Shop {
     }
 
     /// The same as `order`, but with references that are alive while it is suspended.
-    #[durable(pinned)]
+    #[durable]
     async fn order(&self, customer: String, names: Vec<String>, note: Option<String>) -> String {
         let mut items: Vec<Item> = Vec::new();
         let list = &mut items;
@@ -115,29 +115,29 @@ impl Shop {
 
 const SHOP: Shop = Shop { factor: 1 };
 const POLLS: u32 = 5;
-const PINNED: u32 = 10;
+const WITH_REFERENCES: u32 = 10;
 
 fn save(polls: u32) -> Result<Vec<u8>, Error> {
     let names = vec!["tea".to_owned(), "coffee".to_owned()];
-    if polls >= PINNED {
+    if polls >= WITH_REFERENCES {
         let mut future = Box::pin(SHOP.order("Ann".to_owned(), names, Some("gift".to_owned())));
-        for poll in PINNED + 1..=polls {
-            assert_eq!(durable::poll_once(&mut future).is_ready(), poll == PINNED + POLLS);
+        for poll in WITH_REFERENCES + 1..=polls {
+            assert_eq!(durable::poll_once(&mut future).is_ready(), poll == WITH_REFERENCES + POLLS);
         }
-        return durable::save_pinned(future.as_mut());
+        return durable::save(future.as_mut());
     }
-    let mut future = order("Ann".to_owned(), names, 5, Some("gift".to_owned()));
+    let mut future = Box::pin(order("Ann".to_owned(), names, 5, Some("gift".to_owned())));
     for poll in 1..=polls {
         assert_eq!(durable::poll_once(&mut future).is_ready(), poll == POLLS);
     }
-    durable::save(&future)
+    durable::save(future.as_mut())
 }
 
 fn finish(snapshot: &[u8]) -> Result<String, Error> {
     match unsafe { durable::restore_like(order, snapshot) } {
         Err(Error::FunctionMismatch { .. }) => {
             let new = SHOP.order(String::new(), Vec::new(), None);
-            Ok(run(unsafe { durable::restore_pinned(new, snapshot)? }))
+            Ok(run(unsafe { durable::restore(new, snapshot)? }))
         }
         future => Ok(run(future?)),
     }

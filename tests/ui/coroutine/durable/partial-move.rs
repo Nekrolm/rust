@@ -11,9 +11,17 @@ use durable_rt::*;
 struct Pair(String, String);
 
 unsafe impl Durable for Pair {
-    fn save(&self, out: &mut dyn Sink) -> Result<(), Error> {
-        self.0.save(out)?;
-        self.1.save(out)
+    type Refs = Owned;
+
+    unsafe fn save(this: *const Self, out: &mut dyn Sink) -> Result<(), Error> {
+        unsafe {
+            Durable::save(&raw const (*this).0, out)?;
+            Durable::save(&raw const (*this).1, out)
+        }
+    }
+
+    unsafe fn attach(_: *mut Self) -> Result<(), Error> {
+        Ok(())
     }
 
     unsafe fn restore(_: *mut Self, _: &mut dyn Source) -> Result<(), Error> {

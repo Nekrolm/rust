@@ -82,10 +82,11 @@ async fn repeated() {
     drop(value);
 }
 
-fn all_names<F: Future + Durable + Unpin>(mut future: F) -> Vec<(String, Vec<String>)> {
+fn all_names<F: Future + Durable>(future: F) -> Vec<(String, Vec<String>)> {
+    let mut future = Box::pin(future);
     let mut all = Vec::new();
     loop {
-        let (state, mut fields) = names(&future);
+        let (state, mut fields) = names(&mut future);
         fields.sort();
         all.push((state, fields));
         if poll(&mut future).is_ready() {
@@ -94,7 +95,7 @@ fn all_names<F: Future + Durable + Unpin>(mut future: F) -> Vec<(String, Vec<Str
     }
 }
 
-fn states<F: Future + Durable + Unpin>(future: F) -> Vec<String> {
+fn states<F: Future + Durable>(future: F) -> Vec<String> {
     all_names(future).into_iter().map(|(state, _)| state).collect()
 }
 

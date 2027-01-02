@@ -1106,7 +1106,8 @@ fn assemble_candidates_from_impls<'cx, 'tcx>(
                         | LangItem::FnStaticTrait
                         | LangItem::AsyncFn
                         | LangItem::AsyncFnMut
-                        | LangItem::AsyncFnOnce,
+                        | LangItem::AsyncFnOnce
+                        | LangItem::Durable,
                     ) => true,
                     Some(LangItem::AsyncFnKindHelper) => {
                         // FIXME(async_closures): Validity constraints here could be cleaned up.
@@ -1674,6 +1675,11 @@ fn confirm_builtin_candidate<'cx, 'tcx>(
         } else {
             bug!("unexpected associated type {:?} in `Field`", obligation.predicate);
         }
+    } else if tcx.is_lang_item(trait_def_id, LangItem::Durable) {
+        let ty::Coroutine(def_id, _) = self_ty.kind() else {
+            bug!("only coroutines have a built-in `Durable` impl, but not `{self_ty}`")
+        };
+        (tcx.durable_coroutine_refs_ty(def_id).into(), PredicateObligations::new())
     } else if tcx.is_lang_item(trait_def_id, LangItem::FnStaticTrait) {
         match tcx.as_lang_item(item_def_id) {
             Some(LangItem::FnStaticFnPtr) => {
