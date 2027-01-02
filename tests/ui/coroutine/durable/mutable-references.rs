@@ -76,9 +76,30 @@ async fn child() -> (String, usize) {
     (text, len)
 }
 
+#[derive(Debug, PartialEq)]
 struct Counter {
     value: u32,
     log: Vec<String>,
+}
+
+unsafe impl Durable for Counter {
+    type Refs = Owned;
+
+    unsafe fn save(this: *const Self, out: &mut dyn Sink) -> Result<(), Error> {
+        unsafe {
+            Durable::save(&raw const (*this).value, out)?;
+            Durable::save(&raw const (*this).log, out)
+        }
+    }
+
+    unsafe fn restore(slot: *mut Self, src: &mut dyn Source) -> Result<(), Error> {
+        unsafe { slot.write(Counter { value: restore_value(src)?, log: restore_value(src)? }) };
+        Ok(())
+    }
+
+    unsafe fn attach(_: *mut Self) -> Result<(), Error> {
+        Ok(())
+    }
 }
 
 impl Counter {
@@ -104,6 +125,13 @@ impl Counter {
     }
 }
 
+// What is changed through the references of the other futures is part of the same snapshot.
+#[durable]
+async fn count(mut counter: Counter, count: u32) -> (u32, Counter) {
+    let result = counter.run(count).await;
+    (result, counter)
+}
+
 // Disjoint parts of the same variable.
 #[durable]
 async fn disjoint() -> (String, String) {
@@ -123,23 +151,5 @@ fn main() {
     assert_eq!(check_round_trips(child), 2 + 2 + 5);
     assert_eq!(check_round_trips(disjoint), 3);
 
-    // What is outside of the future changes, so this has to be restored by the caller.
-    let new = || Counter { value: 0, log: Vec::new() };
-    let mut expected = new();
-    let result = finish(Box::pin(expected.run(2)).as_mut());
-    for polls in 0..=6 {
-        let mut counter = new();
-        let mut future = Box::pin(counter.run(2));
-        for _ in 0..polls {
-            assert!(poll(&mut future).is_pending());
-            // It can be continued after it has been saved.
-            save(&mut future).unwrap();
-        }
-        let tokens = save(&mut future).unwrap();
-        drop(future);
-        let mut future = restore(counter.run(0), tokens).unwrap();
-        assert_eq!(finish(future.as_mut()), result);
-        drop(future);
-        assert_eq!((counter.value, &counter.log), (expected.value, &expected.log));
-    }
+    assert_eq!(check_round_trips(|| count(Counter { value: 0, log: Vec::new() }, 2)), 6);
 }

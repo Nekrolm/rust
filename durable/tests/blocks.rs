@@ -31,7 +31,7 @@ impl Future for Pause {
     }
 }
 
-fn snapshot<F: Future + Durable>(future: F) -> Vec<u8> {
+fn snapshot<F: Future + Durable<Refs = Owned>>(future: F) -> Vec<u8> {
     let mut future = pin!(future);
     assert!(poll_once(&mut future).is_pending());
     save(future).unwrap()

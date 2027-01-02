@@ -12,7 +12,7 @@
 
 extern crate durable_rt;
 
-use std::cell::Cell;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use durable_rt::*;
 
@@ -23,7 +23,7 @@ async fn push(list: &mut String, n: u32) {
 }
 
 #[durable]
-async fn outer(prefix: &String) -> String {
+async fn outer(prefix: String) -> String {
     let mut list = String::new();
     let text = prefix.clone();
     let block = #[durable]
@@ -74,67 +74,55 @@ fn own_captures() {
 /// This is not durable, and does not have to be.
 struct Shop {
     price: u32,
-    calls: Cell<u32>,
+    calls: AtomicU32,
 }
+
+static SHOP: Shop = Shop { price: 5, calls: AtomicU32::new(0) };
 
 // A captured reference is not saved. This does not depend on how it has been captured.
-fn outer_references() {
-    let shop = Shop { price: 5, calls: Cell::new(0) };
-    let text = "abcd".to_owned();
-
-    let by_reference = || {
-        #[durable]
-        async {
-            shop.calls.set(shop.calls.get() + 1);
-            let price = &shop.price;
-            yield_now().await;
-            *price + len(&text).await
-        }
-    };
-    assert_eq!(check_round_trips(by_reference), 2);
-
-    let moved = || {
-        let (shop, text, count) = (&shop, &text, 2u32);
-        #[durable]
-        async move {
-            let mut current = text;
-            let sum = len(current).await * count;
-            let other = "a".to_owned();
-            current = &other;
-            sum + len(current).await * shop.price
-        }
-    };
-    assert_eq!(check_round_trips(moved), 2);
-    assert_eq!(finish(moved()), 8 + 5);
-}
-
-fn with_shop<'a>(shop: &'a Shop, text: &'a String) -> impl Future<Output = u32> + Durable {
-    #[durable]
-    async move {
+#[durable]
+async fn by_reference(text: String) -> u32 {
+    let shop = &SHOP;
+    (#[durable]
+    async {
+        shop.calls.fetch_add(1, Ordering::Relaxed);
         let price = &shop.price;
         yield_now().await;
-        *price + len(text).await
-    }
+        *price + len(&text).await
+    })
+    .await
 }
 
-fn other_references() {
-    let shop = Shop { price: 5, calls: Cell::new(0) };
-    let text = "abcd".to_owned();
-    let mut future = Box::pin(with_shop(&shop, &text));
-    assert!(poll(&mut future).is_pending());
-    let tokens = save(&mut future).unwrap();
-    assert_eq!(finish(future), 9);
-    let (other, text) = (Shop { price: 100, calls: Cell::new(0) }, String::new());
-    assert_eq!(finish(restore(with_shop(&other, &text), tokens).unwrap()), 100);
+#[durable]
+async fn by_moved_reference(text: String) -> u32 {
+    let shop = &SHOP;
+    let text = &text;
+    let count = 2u32;
+    (#[durable]
+    async move {
+        let mut current = text;
+        let sum = len(current).await * count;
+        let other = "a".to_owned();
+        current = &other;
+        sum + len(current).await * shop.price
+    })
+    .await
+}
+
+fn outer_references() {
+    let text = || "abcd".to_owned();
+    assert_eq!(check_round_trips(|| by_reference(text())), 2);
+    assert_eq!(check_round_trips(|| by_moved_reference(text())), 2);
+    assert_eq!(finish(by_moved_reference(text())), 8 + 5);
 }
 
 // A block that is created in a durable future can borrow from its variables.
 #[durable]
-async fn block_in_function(external: &String) -> String {
+async fn block_in_function(external: String) -> String {
     let mut list = vec![1u32];
     let text = "ab".to_owned();
     let length = (#[durable]
-    async { len(&text).await + len(external).await })
+    async { len(&text).await + len(&external).await })
     .await;
     let push = #[durable]
     async {
@@ -149,18 +137,8 @@ async fn block_in_function(external: &String) -> String {
     format!("{list:?}")
 }
 
-// The future of a closure gets references from its arguments and from what the closure captures.
+// The future of a closure takes what the closure has captured, and can have references to that.
 fn closures() {
-    let text = "abc".to_owned();
-    let closure = #[durable]
-    async |count: &u32, other: &String| {
-        let own = other.clone();
-        let sum = len(&text).await + len(&own).await;
-        sum * *count
-    };
-    let other = "d".to_owned();
-    assert_eq!(check_round_trips(|| closure(&2, &other)), 2);
-
     let own = "ab".to_owned();
     let number = 7u32;
     let closure = #[durable]
@@ -172,33 +150,12 @@ fn closures() {
     };
     assert_eq!(check_round_trips(|| closure.clone()(1)), 1);
     assert_eq!(finish(closure(1)), 1 + 2 + 7);
-
-    // The future from a call by value has another type, but it is saved in the same way.
-    fn call_once<F: Future>(closure: impl FnOnce(u32) -> F) -> F {
-        closure(3)
-    }
-    let text = &text;
-    let closure = #[durable]
-    async move |x: u32| {
-        let number = &number;
-        let sum = len(text).await + *number;
-        yield_now().await;
-        sum + x + *number
-    };
-    assert_eq!(check_round_trips(|| closure(3)), 2);
-    assert_eq!(check_round_trips(|| call_once(closure)), 2);
-    let mut future = Box::pin(call_once(closure));
-    assert!(poll(&mut future).is_pending());
-    let tokens = save(&mut future).unwrap();
-    assert_eq!(finish(restore(closure(0), tokens).unwrap()), 3 + 7 + 3 + 7);
 }
 
 fn main() {
-    let prefix = "ab".to_owned();
-    assert_eq!(check_round_trips(|| outer(&prefix)), 5);
+    assert_eq!(check_round_trips(|| outer("ab".to_owned())), 5);
     own_captures();
     outer_references();
-    other_references();
-    assert_eq!(check_round_trips(|| block_in_function(&prefix)), 5);
+    assert_eq!(check_round_trips(|| block_in_function("ab".to_owned())), 5);
     closures();
 }

@@ -12,21 +12,21 @@ use std::pin::pin;
 
 use durable_rt::*;
 
-fn function(future: impl Durable) -> String {
+fn function(future: impl Durable<Refs = Owned>) -> String {
     let Token::Header { function, .. } = save(&mut pin!(future)).unwrap().swap_remove(0) else {
         unreachable!()
     };
     function
 }
 
-fn one() -> impl Durable {
+fn one() -> impl Durable<Refs = Owned> {
     // Other closures do not matter.
     let _ = || async {};
     #[durable]
     async {}
 }
 
-fn closure() -> impl Durable {
+fn closure() -> impl Durable<Refs = Owned> {
     (#[durable]
     async || {})()
 }
@@ -77,7 +77,7 @@ macro_rules! block {
     };
 }
 
-fn source(future: impl Durable) -> u128 {
+fn source(future: impl Durable<Refs = Owned>) -> u128 {
     let Token::Header { source, .. } = save(&mut pin!(future)).unwrap()[0] else { unreachable!() };
     source
 }

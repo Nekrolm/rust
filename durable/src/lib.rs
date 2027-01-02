@@ -1,5 +1,5 @@
-//! Save the state of an `async fn` or an async block between two polls, and restore it in another process, possibly on
-//! another platform.
+//! Save the state of an `async fn` or an async block between two polls, and restore it in another
+//! process, possibly on another platform.
 //!
 //! ```
 //! #![feature(durable_coroutines)]
@@ -36,47 +36,52 @@
 //!
 //! # References
 //!
-//! References are not saved. A future that is restored borrows everything again instead. If the
-//! arguments contain references, then somebody has to provide them: [`restore`] takes them from a new
-//! future of the same function.
+//! References are not saved. A future that is restored borrows everything again instead. So whatever
+//! a reference points to has to be a part of the same snapshot. Therefore a future that is saved must
+//! own everything, but it can lend that to the durable functions that it calls.
 //!
 //! ```
 //! #![feature(durable_coroutines)]
 //!
-//! use std::pin::pin;
+//! #[durable]
+//! async fn process(mut queue: Vec<String>) -> usize {
+//!     let done = drain(&mut queue).await;
+//!     done + queue.len()
+//! }
 //!
-//! struct Shop { price: u32 }
-//!
-//! impl Shop {
-//!     #[durable]
-//!     async fn total(&self, counts: Vec<u32>) -> Vec<u32> {
-//!         let mut totals = Vec::new();
-//!         let mut i = 0;
-//!         while i < counts.len() {
-//!             totals.push(self.cost(&counts, i).await);
-//!             i += 1;
-//!         }
-//!         totals
-//!     }
-//!
-//!     #[durable]
-//!     async fn cost(&self, counts: &Vec<u32>, i: usize) -> u32 {
+//! #[durable]
+//! async fn drain(queue: &mut Vec<String>) -> usize {
+//!     let mut done = 0;
+//!     while let Some(job) = queue.pop() {
 //!         durable::sleep(std::time::Duration::from_millis(1)).await;
-//!         self.price * counts[i]
+//!         done += job.len();
 //!     }
+//!     done
 //! }
 //!
 //! # fn main() -> Result<(), durable::Error> {
-//! let shop = Shop { price: 5 };
-//! let mut future = pin!(shop.total(vec![1, 2]));
+//! let mut future = Box::pin(process(vec!["a".to_owned(), "bc".to_owned()]));
 //! assert!(durable::poll_once(&mut future).is_pending());
-//! let snapshot = durable::save(future)?;
 //!
-//! // `Shop` is not saved, so it has to be there again. The `Vec` is part of the snapshot.
-//! let future = unsafe { durable::restore(shop.total(Vec::new()), &snapshot)? };
-//! assert_eq!(durable::block_on(future), [5, 10]);
+//! // This contains the job that is being processed, and the queue without it.
+//! let snapshot = durable::save(future.as_mut())?;
+//! let future = unsafe { durable::restore_like(process, &snapshot)? };
+//! assert_eq!(durable::block_on(future), 3);
 //! # Ok(())
 //! # }
+//! ```
+//!
+//! The future of `drain` itself cannot be saved. Otherwise nobody would notice if it continued with a
+//! queue that still contains the job, or with an empty one:
+//!
+//! ```compile_fail,E0271
+//! # #![feature(durable_coroutines)]
+//! # #[durable]
+//! # async fn drain(queue: &mut Vec<String>) -> usize {
+//! #     queue.len()
+//! # }
+//! let mut queue = vec!["a".to_owned()];
+//! let snapshot = durable::save(Box::pin(drain(&mut queue)).as_mut());
 //! ```
 //!
 //! What a reference points to has to be known from the code, so only the following ones are possible:
@@ -90,18 +95,93 @@
 //!
 //! The associated type [`Durable::Refs`] tells if a future needs references from outside. If it does,
 //! then it can only be awaited by a durable function that creates it itself. Everything else has to be
-//! `Durable<Refs = Owned>`. For instance, a generic function needs `F: Future + Durable<Refs = Owned>`
-//! to await an argument. Bounds like `T: Serialize + DeserializeOwned` imply that.
+//! `Durable<Refs = Owned>`, including the futures that are passed to [`save`]. For instance, a generic
+//! function needs `F: Future + Durable<Refs = Owned>` to await an argument. Bounds like
+//! `T: Serialize + DeserializeOwned` imply that.
 //!
 //! Containers of futures, like `Pin<Box<F>>` and `Vec<F>`, are not serializable. Use [`boxed`],
 //! [`join`] and [`join_all`] instead.
 //!
+//! # Connections and other resources
+//!
+//! A database connection cannot be saved, and the future that is saved cannot borrow it from outside.
+//! Instead, it can own a value that is saved as what is needed to get the connection again. The
+//! functions that it calls can borrow that as usual.
+//!
+//! ```
+//! #![feature(durable_coroutines)]
+//!
+//! use std::time::Duration;
+//!
+//! use serde::{Deserialize, Serialize, Serializer};
+//!
+//! # struct Connection { url: String }
+//! # impl Connection {
+//! #     fn open(url: &str) -> Connection { Connection { url: url.to_owned() } }
+//! #     fn query(&self, id: u32) -> String { format!("{id} from {}", self.url) }
+//! # }
+//! /// Only the address is saved.
+//! #[derive(Deserialize)]
+//! #[serde(from = "String")]
+//! struct Database {
+//!     url: String,
+//!     connection: Connection,
+//! }
+//!
+//! impl Serialize for Database {
+//!     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+//!         serializer.serialize_str(&self.url)
+//!     }
+//! }
+//!
+//! impl From<String> for Database {
+//!     fn from(url: String) -> Database {
+//!         Database { connection: Connection::open(&url), url }
+//!     }
+//! }
+//!
+//! impl Database {
+//!     #[durable]
+//!     async fn name(&self, id: u32) -> String {
+//!         durable::sleep(Duration::from_millis(1)).await;
+//!         self.connection.query(id)
+//!     }
+//! }
+//!
+//! #[durable]
+//! async fn names(database: Database, count: u32) -> Vec<String> {
+//!     let mut names = Vec::new();
+//!     let mut id = 0;
+//!     while id < count {
+//!         names.push(database.name(id).await);
+//!         id += 1;
+//!     }
+//!     names
+//! }
+//!
+//! # fn main() -> Result<(), durable::Error> {
+//! let mut future = Box::pin(names(Database::from("db".to_owned()), 2));
+//! assert!(durable::poll_once(&mut future).is_pending());
+//! let snapshot = durable::save(future.as_mut())?;
+//!
+//! // This connects again.
+//! let future = unsafe { durable::restore_like(names, &snapshot)? };
+//! assert_eq!(durable::block_on(future), ["0 from db", "1 from db"]);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! If there is one for the whole process, it can also be a `static`, like
+//! `static DATABASE: LazyLock<Database>`. Durable functions can borrow that with `&DATABASE`.
+//!
+//! Neither of them is part of a snapshot. If the future has changed something there, then it will find
+//! whatever is there when it is restored.
+//!
 //! # Async blocks and closures
 //!
 //! `#[durable]` also works for async blocks and async closures. What they capture is treated like the
-//! arguments of a function: values are saved, and references have to be provided again. So they usually
-//! need `move`, as they capture references otherwise. Attributes on expressions need
-//! `#![feature(stmt_expr_attributes)]`.
+//! arguments of a function. So they need `move` if they are to be saved on their own, as they capture
+//! references otherwise. Attributes on expressions need `#![feature(stmt_expr_attributes)]`.
 //!
 //! ```
 //! #![feature(durable_coroutines, stmt_expr_attributes)]
@@ -140,7 +220,7 @@
 //! A snapshot refers to functions, suspension points and variables by name. So any program that
 //! contains the same functions can restore it: another build, one for another platform or one from
 //! another compiler. By default the source of the functions has to be the same, see
-//! [`restore_compatible`] for changed ones. Use `#[durable(name = "...")]` to give a function a name
+//! [`restore_compatible_like`] for changed ones. Use `#[durable(name = "...")]` to give a function a name
 //! that does not change when it is moved or renamed.
 //!
 //! Values are stored with the names of their fields. So what is possible after a change of their types
@@ -179,7 +259,7 @@ pub use time::{Sleep, sleep, sleep_until};
 pub enum Error {
     /// The snapshot belongs to another function, or to other generic arguments.
     FunctionMismatch { expected: String, found: String },
-    /// The source of the function has changed since. See [`restore_compatible`].
+    /// The source of the function has changed since. See [`restore_compatible_like`].
     SourceChanged { function: String },
     /// The source of the function has changed, and the name is not unique. So it may mean something
     /// else now.
@@ -261,7 +341,8 @@ impl std::error::Error for Error {}
 /// - If `restore` returns `Ok`, it must have initialized everything but references, such that the value
 ///   can be dropped.
 /// - If `attach` returns `Ok` after that, then the value must be complete.
-/// - If `Refs` is [`Owned`], then `attach` must not need anything but the value itself.
+/// - If `Refs` is [`Owned`], then `attach` must not need anything but the value itself. Nobody else can
+///   provide what is missing, as only values like that can be saved on their own.
 #[rustc_coinductive]
 #[lang = "durable"]
 #[diagnostic::on_unimplemented(
@@ -306,13 +387,14 @@ pub unsafe trait Durable: Sized {
     unsafe fn attach(this: *mut Self) -> Result<(), Error>;
 }
 
-/// [`Durable::Refs`] of values that do not depend on references from outside. They can be passed around
-/// like others that are saved.
+/// [`Durable::Refs`] of values that do not depend on references from outside. Only these can be saved on
+/// their own, see [`save`].
 #[lang = "durable_refs_owned"]
 pub struct Owned;
 
 /// [`Durable::Refs`] of futures of functions with references as arguments, and of blocks and closures
-/// that capture references.
+/// that capture references. They can only be saved as a part of the durable future that awaits them, which
+/// has to own what they refer to.
 #[lang = "durable_refs_external"]
 pub struct External;
 
@@ -352,12 +434,16 @@ unsafe fn restore_value<T: Durable>(src: &mut Reader<'_>) -> Result<T, Error> {
 }
 
 /// Takes a snapshot of a future, which can be polled further.
-pub fn save<F: Future + Durable>(future: Pin<&mut F>) -> Result<Vec<u8>, Error> {
+///
+/// The future must own everything that it refers to. If the compiler complains that it has found
+/// [`External`] instead of [`Owned`], then call the function from another durable one that owns what it
+/// borrows, and save the future of that.
+pub fn save<F: Future + Durable<Refs = Owned>>(future: Pin<&mut F>) -> Result<Vec<u8>, Error> {
     struct Attach<F: Durable>(*mut F);
 
     impl<F: Durable> Drop for Attach<F> {
         fn drop(&mut self) {
-            // SAFETY: The future is pinned and valid, and so are its arguments.
+            // SAFETY: The future is pinned and valid, and it does not need anything from outside.
             unsafe { F::attach(self.0) }.expect("borrowed values cannot have changed");
         }
     }
@@ -371,29 +457,25 @@ pub fn save<F: Future + Durable>(future: Pin<&mut F>) -> Result<Vec<u8>, Error> 
     Ok(out.finish())
 }
 
-/// Restores a future from a snapshot. The source of all durable functions in it must not have
-/// changed, apart from comments and formatting.
-///
-/// References are not part of a snapshot. They are taken from `future`, which has to be a new future of
-/// the same function, like `process(&db, Order::default())`. All of its other arguments are dropped.
-/// If there are no references among the arguments, then [`restore_like`] is simpler.
+/// Restores a future of the type that `_like` returns from a snapshot. The source of all durable
+/// functions in it must not have changed, apart from comments and formatting. `_like` is only there to
+/// tell the type, which has no name. It is not called.
 ///
 /// # Safety
 ///
-/// - The snapshot must have been returned by [`save`], and it must not have been changed since. It
-///   tells where to continue in the code of the future and what its variables contain, so one from an
-///   untrusted source can put the future into a state that is impossible otherwise.
-/// - References in `future` must point to something that is equivalent to what the original ones
-///   referred to, as the code may rely on what it has seen there before.
-pub unsafe fn restore<F: Future + Durable>(
-    future: F,
-    snapshot: &[u8],
-) -> Result<Pin<Box<F>>, Error> {
+/// The snapshot must have been returned by [`save`], and it must not have been changed since. It tells
+/// where to continue in the code of the future and what its variables contain, so one from an untrusted
+/// source can put the future into a state that is impossible otherwise.
+pub unsafe fn restore_like<Args, F>(_like: F, snapshot: &[u8]) -> Result<Pin<Box<F::Output>>, Error>
+where
+    Args: Tuple,
+    F: FnOnce<Args, Output: Future + Durable<Refs = Owned>>,
+{
     // SAFETY: Guaranteed by the caller.
-    unsafe { restore_boxed(future, Reader::new(snapshot, false)?) }
+    unsafe { restore_boxed(Reader::new(snapshot, false)?) }
 }
 
-/// Like [`restore`], but the durable functions may have been changed since the snapshot was taken.
+/// Like [`restore_like`], but the durable functions may have been changed since the snapshot was taken.
 ///
 /// This succeeds if each function still has a suspension point with the same name, and if the
 /// snapshot has a value for everything that the function now needs there. Variables that do not exist
@@ -407,56 +489,8 @@ pub unsafe fn restore<F: Future + Durable>(
 ///
 /// # Safety
 ///
-/// See [`restore`]. In addition, the changed function has to work with the values that the previous
-/// version has computed. Nobody checks what they mean.
-pub unsafe fn restore_compatible<F: Future + Durable>(
-    future: F,
-    snapshot: &[u8],
-) -> Result<Pin<Box<F>>, Error> {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { restore_boxed(future, Reader::new(snapshot, true)?) }
-}
-
-/// [`restore`] for a place that is chosen by the caller, for instance on the stack or in an arena.
-/// Whatever `slot` contains is overwritten. If this succeeds, then the caller is responsible for
-/// dropping the future, as `MaybeUninit` does not do that.
-///
-/// # Safety
-///
-/// See [`restore`]. In addition, the future must be dropped before the memory is reused.
-pub unsafe fn restore_in_place<'a, F: Future + Durable>(
-    slot: Pin<&'a mut MaybeUninit<F>>,
-    future: F,
-    snapshot: &[u8],
-) -> Result<Pin<&'a mut F>, Error> {
-    // SAFETY: Guaranteed by the caller. The slot is only used as a pinned future after that.
-    unsafe {
-        let slot = slot.get_unchecked_mut();
-        replace_restored(slot, future, Reader::new(snapshot, false)?)?;
-        Ok(Pin::new_unchecked(slot.assume_init_mut()))
-    }
-}
-
-/// [`restore`] for a future of the type that `_like` returns, if it does not depend on references from
-/// outside. The function is not called.
-///
-/// # Safety
-///
-/// See [`restore`].
-pub unsafe fn restore_like<Args, F>(_like: F, snapshot: &[u8]) -> Result<Pin<Box<F::Output>>, Error>
-where
-    Args: Tuple,
-    F: FnOnce<Args, Output: Future + Durable<Refs = Owned>>,
-{
-    // SAFETY: Guaranteed by the caller.
-    unsafe { restore_owned(Reader::new(snapshot, false)?) }
-}
-
-/// [`restore_compatible`] for a future of the type that `_like` returns, see [`restore_like`].
-///
-/// # Safety
-///
-/// See [`restore_compatible`].
+/// See [`restore_like`]. In addition, the changed function has to work with the values that the
+/// previous version has computed. Nobody checks what they mean.
 pub unsafe fn restore_compatible_like<Args, F>(
     _like: F,
     snapshot: &[u8],
@@ -466,45 +500,44 @@ where
     F: FnOnce<Args, Output: Future + Durable<Refs = Owned>>,
 {
     // SAFETY: Guaranteed by the caller.
-    unsafe { restore_owned(Reader::new(snapshot, true)?) }
+    unsafe { restore_boxed(Reader::new(snapshot, true)?) }
 }
 
-unsafe fn restore_boxed<F: Durable>(future: F, src: Reader<'_>) -> Result<Pin<Box<F>>, Error> {
-    let mut slot = Box::new_uninit();
-    // SAFETY: Guaranteed by the caller. The slot is initialized if this succeeds.
+/// [`restore_like`] for a place that is chosen by the caller, for instance on the stack or in an arena.
+/// Whatever `slot` contains is overwritten. If this succeeds, then the caller is responsible for
+/// dropping the future, as `MaybeUninit` does not do that.
+///
+/// # Safety
+///
+/// See [`restore_like`]. In addition, the future must be dropped before the memory is reused.
+pub unsafe fn restore_in_place<'a, Args, F>(
+    slot: Pin<&'a mut MaybeUninit<F::Output>>,
+    _like: F,
+    snapshot: &[u8],
+) -> Result<Pin<&'a mut F::Output>, Error>
+where
+    Args: Tuple,
+    F: FnOnce<Args, Output: Future + Durable<Refs = Owned>>,
+{
+    // SAFETY: Guaranteed by the caller. The slot is only used as a pinned future after that.
     unsafe {
-        replace_restored(&mut slot, future, src)?;
-        Ok(Box::into_pin(slot.assume_init()))
+        let slot = slot.get_unchecked_mut();
+        write_restored(slot, Reader::new(snapshot, false)?)?;
+        Ok(Pin::new_unchecked(slot.assume_init_mut()))
     }
 }
 
-unsafe fn restore_owned<F: Durable<Refs = Owned>>(src: Reader<'_>) -> Result<Pin<Box<F>>, Error> {
+unsafe fn restore_boxed<F: Durable<Refs = Owned>>(src: Reader<'_>) -> Result<Pin<Box<F>>, Error> {
     let mut slot = Box::new_uninit();
-    // SAFETY: Guaranteed by the caller. There are no references that would have to be there already.
-    // The slot is initialized if this succeeds.
+    // SAFETY: Guaranteed by the caller. The slot is initialized if this succeeds.
     unsafe {
         write_restored(&mut slot, src)?;
         Ok(Box::into_pin(slot.assume_init()))
     }
 }
 
-/// Initializes `slot` if it returns `Ok`. References from outside are taken from `future`.
-unsafe fn replace_restored<F: Durable>(
-    slot: &mut MaybeUninit<F>,
-    future: F,
-    src: Reader<'_>,
-) -> Result<(), Error> {
-    slot.write(future);
-    // SAFETY: Dropping a future does not change references in it, so they are still there for
-    // `attach`. Nothing drops the slot if one of these panics.
-    unsafe {
-        slot.assume_init_drop();
-        write_restored(slot, src)
-    }
-}
-
-/// Initializes `slot` if it returns `Ok`. It must already contain all references from outside.
-unsafe fn write_restored<F: Durable>(
+/// Initializes `slot` if it returns `Ok`.
+unsafe fn write_restored<F: Durable<Refs = Owned>>(
     slot: &mut MaybeUninit<F>,
     mut src: Reader<'_>,
 ) -> Result<(), Error> {
@@ -538,7 +571,7 @@ pub fn block_on_with_checkpoints<F, E>(
     mut checkpoint: impl FnMut(&[u8]) -> Result<(), E>,
 ) -> Result<F::Output, E>
 where
-    F: Future + Durable,
+    F: Future + Durable<Refs = Owned>,
     E: From<Error>,
 {
     block_on_steps(|cx| match future.as_mut().poll(cx) {

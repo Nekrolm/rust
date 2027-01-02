@@ -45,6 +45,12 @@ async fn tuple((a, b): (&u32, &u32)) -> u32 {
 }
 
 #[durable]
+async fn constant_tuple() -> u32 {
+    const PAIR: (&u32, &u32) = (&1, &2);
+    tuple(PAIR).await
+}
+
+#[durable]
 async fn constants() -> u32 {
     let s = &S;
     let t: &[u8] = b"abc";
@@ -183,7 +189,7 @@ fn main() {
     assert_eq!(check_round_trips(|| guard(Some(5))), 1);
     assert_eq!(check_round_trips(|| guard(Some(1))), 2);
     assert_eq!(check_round_trips(|| guard(None)), 0);
-    assert_eq!(check_round_trips(|| tuple((&1, &2))), 1);
+    assert_eq!(check_round_trips(constant_tuple), 1);
     assert_eq!(check_round_trips(constants), 1);
     assert_eq!(check_round_trips(|| if_let(Some(1))), 2);
     assert_eq!(check_round_trips(|| if_let(None)), 0);

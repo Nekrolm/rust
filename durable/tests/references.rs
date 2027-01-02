@@ -2,14 +2,15 @@
 
 #![feature(durable_coroutines)]
 
-use std::cell::Cell;
 use std::mem::MaybeUninit;
 use std::pin::{Pin, pin};
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::task::{Context, Poll};
 
 use durable::{
-    Durable, Error, block_on, block_on_with_checkpoints, poll_once, restore, restore_compatible,
-    restore_in_place, save,
+    Durable, Error, Owned, block_on, block_on_with_checkpoints, poll_once, restore_compatible_like,
+    restore_in_place, restore_like, save,
 };
 use serde::{Deserialize, Serialize};
 
@@ -42,14 +43,14 @@ struct Order {
 /// This is not serializable.
 struct Shop {
     prices: [u32; 2],
-    log: Cell<u32>,
+    log: AtomicU32,
 }
 
 impl Shop {
     #[durable]
     async fn price(&self, name: &String) -> u32 {
         pause().await;
-        self.log.set(self.log.get() + 1);
+        self.log.fetch_add(1, Ordering::Relaxed);
         self.prices[name.len() % 2]
     }
 
@@ -79,8 +80,11 @@ impl Shop {
     }
 }
 
-fn shop() -> Shop {
-    Shop { prices: [3, 5], log: Cell::new(0) }
+static SHOP: Shop = Shop { prices: [3, 5], log: AtomicU32::new(0) };
+
+#[durable]
+async fn process(order: Order) -> Vec<String> {
+    SHOP.process(order).await
 }
 
 fn order() -> Order {
@@ -90,12 +94,11 @@ fn order() -> Order {
 
 #[test]
 fn every_suspension_point() {
-    let shop = shop();
-    let expected = block_on(shop.process(order()));
+    let expected = block_on(process(order()));
     assert_eq!(expected, ["Ann: 8", "5"]);
 
     let mut snapshots = Vec::new();
-    let result = block_on_with_checkpoints(pin!(shop.process(order())), |snapshot| {
+    let result = block_on_with_checkpoints(pin!(process(order())), |snapshot| {
         snapshots.push(snapshot.to_vec());
         Ok::<_, Error>(())
     });
@@ -103,15 +106,12 @@ fn every_suspension_point() {
     assert_eq!(snapshots.len(), 5);
 
     for snapshot in snapshots {
-        let other = self::shop();
-        let mut future = unsafe { restore(other.process(Order::default()), &snapshot).unwrap() };
+        let mut future = unsafe { restore_like(process, &snapshot).unwrap() };
         assert_eq!(save(future.as_mut()).unwrap(), snapshot);
         assert_eq!(block_on(future), expected);
 
         let mut slot = pin!(MaybeUninit::uninit());
-        let future = unsafe {
-            restore_in_place(slot.as_mut(), other.process(Order::default()), &snapshot).unwrap()
-        };
+        let future = unsafe { restore_in_place(slot.as_mut(), process, &snapshot).unwrap() };
         unsafe { drop_after(future, |future| assert_eq!(block_on(future), expected)) };
     }
 }
@@ -123,24 +123,78 @@ unsafe fn drop_after<F>(mut future: Pin<&mut F>, f: impl FnOnce(Pin<&mut F>)) {
 
 #[test]
 fn errors() {
-    let shop = shop();
-    let mut future = Box::pin(shop.process(order()));
+    let mut future = Box::pin(process(order()));
     assert!(poll_once(&mut future).is_pending());
     let snapshot = save(future.as_mut()).unwrap();
 
     for len in 0..snapshot.len() {
-        let result = unsafe { restore(shop.process(order()), &snapshot[..len]) };
+        let result = unsafe { restore_like(process, &snapshot[..len]) };
         assert!(matches!(result.err(), Some(Error::UnexpectedEnd)));
     }
     let long = [&snapshot[..], &[0]].concat();
-    let result = unsafe { restore(shop.process(order()), &long) };
+    let result = unsafe { restore_like(process, &long) };
     assert!(matches!(result.err(), Some(Error::TrailingBytes(1))));
-    let mut other = order();
-    let result = unsafe { restore(shop.checkout(&mut other), &snapshot) };
+    let result = unsafe { restore_like(fails, &snapshot) };
     assert!(matches!(result.err(), Some(Error::FunctionMismatch { .. })));
 
     // This one is still intact.
     assert_eq!(block_on(future), ["Ann: 8", "5"]);
+}
+
+// What is changed through a reference has to be in the same state as the future that has changed it.
+#[durable]
+async fn drain(queue: &mut Vec<String>, done: &mut Vec<String>) {
+    while let Some(job) = queue.pop() {
+        pause().await;
+        done.push(job);
+        pause().await;
+    }
+}
+
+#[durable]
+async fn run_queue(mut queue: Vec<String>) -> (Vec<String>, usize) {
+    let mut done = Vec::new();
+    drain(&mut queue, &mut done).await;
+    (done, queue.len())
+}
+
+#[test]
+fn queue() {
+    let jobs = || ["a", "b", "c"].map(str::to_owned).to_vec();
+    let mut snapshots = vec![save(pin!(run_queue(jobs()))).unwrap()];
+    let result = block_on_with_checkpoints(pin!(run_queue(jobs())), |snapshot| {
+        snapshots.push(snapshot.to_vec());
+        Ok::<_, Error>(())
+    });
+    let expected = (["c", "b", "a"].map(str::to_owned).to_vec(), 0);
+    assert_eq!(result.unwrap(), expected);
+    assert_eq!(snapshots.len(), 7);
+    for snapshot in snapshots {
+        assert_eq!(block_on(unsafe { restore_like(run_queue, &snapshot).unwrap() }), expected);
+    }
+}
+
+// A resource for the whole process.
+static LAZY_SHOP: LazyLock<Shop> =
+    LazyLock::new(|| Shop { prices: [1, 2], log: AtomicU32::new(0) });
+
+#[durable]
+async fn lazy_price(shop: &LazyLock<Shop>, name: String) -> u32 {
+    pause().await;
+    shop.prices[name.len() % 2]
+}
+
+#[durable]
+async fn with_lazy_shop(name: String) -> u32 {
+    lazy_price(&LAZY_SHOP, name).await
+}
+
+#[test]
+fn lazy_static() {
+    let mut future = Box::pin(with_lazy_shop("tea".to_owned()));
+    assert!(poll_once(&mut future).is_pending());
+    let snapshot = save(future.as_mut()).unwrap();
+    assert_eq!(block_on(unsafe { restore_like(with_lazy_shop, &snapshot).unwrap() }), 2);
 }
 
 /// A value whose serialization fails or panics.
@@ -186,7 +240,7 @@ fn usable_after_failed_save() {
 macro_rules! version {
     ($name:ident, |$pair:ident| $($body:tt)*) => {
         #[durable(name = "versioned")]
-        async fn $name($pair: (String, String), _unused: &u32) -> String {
+        async fn $name($pair: (String, String)) -> String {
             $($body)*
         }
     };
@@ -214,21 +268,22 @@ version! { not_a_reference, |pair| {
     item + &pair.1
 }}
 
-fn changed<F: Future<Output = String> + Durable>(future: F) -> Result<String, Error> {
+fn changed<F: Future<Output = String> + Durable<Refs = Owned>>(
+    like: impl Fn((String, String)) -> F,
+) -> Result<String, Error> {
     let pair = ("a".to_owned(), "b".to_owned());
-    let mut original = pin!(v1(pair, &0));
+    let mut original = pin!(v1(pair));
     assert!(poll_once(&mut original).is_pending());
     let snapshot = save(original)?;
-    unsafe { restore_compatible(future, &snapshot).map(block_on) }
+    unsafe { restore_compatible_like(like, &snapshot).map(block_on) }
 }
 
 #[test]
 fn changed_functions() {
-    let empty = <(String, String)>::default;
-    assert_eq!(changed(v1(empty(), &0)).unwrap(), "a");
-    assert_eq!(changed(same_target(empty(), &0)).unwrap(), "a b");
-    let error = changed(other_target(empty(), &0)).unwrap_err();
+    assert_eq!(changed(v1).unwrap(), "a");
+    assert_eq!(changed(same_target).unwrap(), "a b");
+    let error = changed(other_target).unwrap_err();
     assert_eq!(error.to_string(), "`item` in `versioned` refers to `pair.1` now, not to `pair.0`",);
-    let error = changed(not_a_reference(empty(), &0)).unwrap_err();
+    let error = changed(not_a_reference).unwrap_err();
     assert!(matches!(error, Error::MissingValue { name, .. } if name == "item"));
 }

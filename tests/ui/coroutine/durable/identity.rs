@@ -84,7 +84,7 @@ mod v2 {
     }
 }
 
-fn function(future: impl Durable) -> String {
+fn function(future: impl Durable<Refs = Owned>) -> String {
     let Token::Header { function, .. } = save(&mut pin!(future)).unwrap().swap_remove(0) else {
         unreachable!()
     };

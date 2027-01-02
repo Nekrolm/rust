@@ -1,0 +1,121 @@
+error[E0271]: type mismatch resolving `<impl Future<Output = u32> + Durable<Refs = External> as Durable>::Refs == Owned`
+  --> $DIR/external-at-root.rs:70:18
+   |
+LL |     let _ = save(&mut Box::pin(drain(&mut vec![1, 2])));
+   |             ---- ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `Owned`, found `External`
+   |             |
+   |             required by a bound introduced by this call
+   |
+note: required by a bound in `durable_rt::save`
+  --> $DIR/auxiliary/durable_rt.rs:480:33
+   |
+LL | pub fn save<P>(future: &mut Pin<P>) -> Result<Vec<Token>, Error>
+LL | where
+LL |     P: DerefMut<Target: Durable<Refs = Owned>>,
+   |                                 ^^^^^^^^^^^^ required by this bound in `save`
+
+error[E0271]: type mismatch resolving `<impl Future<Output = u32> + Durable<Refs = External> as Durable>::Refs == Owned`
+  --> $DIR/external-at-root.rs:71:18
+   |
+LL |     let _ = save(&mut Box::pin(shared(&x)));
+   |             ---- ^^^^^^^^^^^^^^^^^^^^^^^^^ expected `Owned`, found `External`
+   |             |
+   |             required by a bound introduced by this call
+   |
+note: required by a bound in `durable_rt::save`
+  --> $DIR/auxiliary/durable_rt.rs:480:33
+   |
+LL | pub fn save<P>(future: &mut Pin<P>) -> Result<Vec<Token>, Error>
+LL | where
+LL |     P: DerefMut<Target: Durable<Refs = Owned>>,
+   |                                 ^^^^^^^^^^^^ required by this bound in `save`
+
+error[E0271]: type mismatch resolving `<impl Future<Output = u32> + Durable<Refs = External> as Durable>::Refs == Owned`
+  --> $DIR/external-at-root.rs:72:18
+   |
+LL |     let _ = save(&mut Box::pin(Shop(1).price()));
+   |             ---- ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `Owned`, found `External`
+   |             |
+   |             required by a bound introduced by this call
+   |
+note: required by a bound in `durable_rt::save`
+  --> $DIR/auxiliary/durable_rt.rs:480:33
+   |
+LL | pub fn save<P>(future: &mut Pin<P>) -> Result<Vec<Token>, Error>
+LL | where
+LL |     P: DerefMut<Target: Durable<Refs = Owned>>,
+   |                                 ^^^^^^^^^^^^ required by this bound in `save`
+
+error[E0271]: type mismatch resolving `<impl Future<Output = u32> + Durable as Durable>::Refs == Owned`
+  --> $DIR/external-at-root.rs:73:18
+   |
+LL |     let _ = save(&mut Box::pin(context(Context(&x))));
+   |             ---- ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `Owned`, found associated type
+   |             |
+   |             required by a bound introduced by this call
+   |
+   = note:       expected struct `durable_rt::Owned`
+           found associated type `<impl Future<Output = u32> + Durable as Durable>::Refs`
+note: required by a bound in `durable_rt::save`
+  --> $DIR/auxiliary/durable_rt.rs:480:33
+   |
+LL | pub fn save<P>(future: &mut Pin<P>) -> Result<Vec<Token>, Error>
+LL | where
+LL |     P: DerefMut<Target: Durable<Refs = Owned>>,
+   |                                 ^^^^^^^^^^^^ required by this bound in `save`
+help: consider constraining the associated type `<impl Future<Output = u32> + Durable as Durable>::Refs` to `durable_rt::Owned`
+   |
+LL | async fn context(x: Context<'_>) -> u32<Refs = durable_rt::Owned> {
+   |                                        ++++++++++++++++++++++++++
+
+error[E0271]: type mismatch resolving `<impl Future<Output = u32> + Durable as Durable>::Refs == Owned`
+  --> $DIR/external-at-root.rs:74:18
+   |
+LL |     let _ = save(&mut Box::pin(alias(&x)));
+   |             ---- ^^^^^^^^^^^^^^^^^^^^^^^^ expected `Owned`, found associated type
+   |             |
+   |             required by a bound introduced by this call
+   |
+   = note:       expected struct `durable_rt::Owned`
+           found associated type `<impl Future<Output = u32> + Durable as Durable>::Refs`
+note: required by a bound in `durable_rt::save`
+  --> $DIR/auxiliary/durable_rt.rs:480:33
+   |
+LL | pub fn save<P>(future: &mut Pin<P>) -> Result<Vec<Token>, Error>
+LL | where
+LL |     P: DerefMut<Target: Durable<Refs = Owned>>,
+   |                                 ^^^^^^^^^^^^ required by this bound in `save`
+help: consider constraining the associated type `<impl Future<Output = u32> + Durable as Durable>::Refs` to `durable_rt::Owned`
+   |
+LL | async fn alias(x: Reference<'_>) -> u32<Refs = durable_rt::Owned> {
+   |                                        ++++++++++++++++++++++++++
+
+error[E0271]: type mismatch resolving `<{async block@external-at-root.rs:80:5} as Durable>::Refs == Owned`
+  --> $DIR/external-at-root.rs:81:13
+   |
+LL |     let _ = restore(block, Vec::new());
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `Owned`, found `External`
+   |
+note: required by a bound in `durable_rt::restore`
+  --> $DIR/auxiliary/durable_rt.rs:510:27
+   |
+LL | pub fn restore<F: Durable<Refs = Owned>>(
+   |                           ^^^^^^^^^^^^ required by this bound in `restore`
+
+error[E0271]: type mismatch resolving `<{async closure body@external-at-root.rs:84:20} as Durable>::Refs == Owned`
+  --> $DIR/external-at-root.rs:88:5
+   |
+LL |     check_round_trips(|| closure(1));
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `Owned`, found `External`
+   |
+note: required by a bound in `durable_rt::check_round_trips`
+  --> $DIR/auxiliary/durable_rt.rs:587:62
+   |
+LL | pub fn check_round_trips<F>(mut make: impl FnMut() -> F) -> usize
+LL | where
+LL |     F: Future<Output: PartialEq + std::fmt::Debug> + Durable<Refs = Owned>,
+   |                                                              ^^^^^^^^^^^^ required by this bound in `check_round_trips`
+
+error: aborting due to 7 previous errors
+
+For more information about this error, try `rustc --explain E0271`.

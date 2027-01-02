@@ -22,7 +22,7 @@ pub async fn len(text: &String) -> usize {
 
 pub fn block<T: Durable<Refs = Owned> + Clone>(
     value: T,
-) -> impl Future<Output = (T, T)> + Durable {
+) -> impl Future<Output = (T, T)> + Durable<Refs = Owned> {
     #[durable]
     async move {
         let first = value.clone();
@@ -33,7 +33,7 @@ pub fn block<T: Durable<Refs = Owned> + Clone>(
 
 pub fn closure(
     x: u32,
-) -> impl AsyncFn(u32) -> u32 + Fn<(u32,), Output: Future<Output = u32> + Durable> {
+) -> impl AsyncFn(u32) -> u32 + Fn<(u32,), Output: Future<Output = u32> + Durable<Refs = Owned>> {
     #[durable]
     async move |y: u32| {
         yield_now().await;

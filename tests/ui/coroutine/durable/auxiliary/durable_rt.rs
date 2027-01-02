@@ -477,7 +477,7 @@ impl Source for Cursor {
 /// Saves a pinned future. It can be polled further.
 pub fn save<P>(future: &mut Pin<P>) -> Result<Vec<Token>, Error>
 where
-    P: DerefMut<Target: Durable>,
+    P: DerefMut<Target: Durable<Refs = Owned>>,
 {
     let mut tokens = Tokens::default();
     unsafe {
@@ -492,7 +492,7 @@ where
 /// Like `save`, but without the hashes of the source.
 pub fn save_tokens<P>(future: &mut Pin<P>) -> Vec<Token>
 where
-    P: DerefMut<Target: Durable>,
+    P: DerefMut<Target: Durable<Refs = Owned>>,
 {
     without_hashes(save(future).unwrap())
 }
@@ -506,15 +506,16 @@ fn without_hashes(mut tokens: Vec<Token>) -> Vec<Token> {
     tokens
 }
 
-/// Turns `future`, which has not been started, into the one that has been saved. It keeps the
-/// references among its arguments.
-pub fn restore<F: Durable>(future: F, tokens: Vec<Token>) -> Result<Pin<Box<F>>, Error> {
+/// Restores a future of the same type as `_like`. Nothing of that future is used.
+pub fn restore<F: Durable<Refs = Owned>>(
+    _like: F,
+    tokens: Vec<Token>,
+) -> Result<Pin<Box<F>>, Error> {
     let len = tokens.len();
     let mut source = Cursor { tokens, position: 0, futures: Vec::new() };
-    let mut slot = Box::new(MaybeUninit::new(future));
+    let mut slot = Box::new_uninit();
     unsafe {
         let ptr = slot.as_mut_ptr();
-        ptr.drop_in_place();
         F::restore(ptr, &mut source)?;
         assert_eq!(source.position, len);
         if let Err(error) = F::attach(ptr) {
@@ -544,7 +545,7 @@ pub fn str(s: &str) -> Token {
 /// The names of the state and of all fields, without those of inner futures.
 pub fn names<P>(future: &mut Pin<P>) -> (String, Vec<String>)
 where
-    P: DerefMut<Target: Durable>,
+    P: DerefMut<Target: Durable<Refs = Owned>>,
 {
     let mut tokens = save(future).unwrap().into_iter();
     let Some(Token::Header { state, .. }) = tokens.next() else { panic!("not a future") };
@@ -580,10 +581,10 @@ pub fn finish<F: Future>(future: F) -> F::Output {
 
 /// Runs the future that `make` returns to completion. For each suspension point this is done twice:
 /// after it has been saved there, and after it has been saved, destroyed and restored. Returns the
-/// number of suspension points. `make` has to return a new future with the same references.
+/// number of suspension points.
 pub fn check_round_trips<F>(mut make: impl FnMut() -> F) -> usize
 where
-    F: Future<Output: PartialEq + std::fmt::Debug> + Durable,
+    F: Future<Output: PartialEq + std::fmt::Debug> + Durable<Refs = Owned>,
 {
     let expected = finish(make());
     for polls in 0.. {

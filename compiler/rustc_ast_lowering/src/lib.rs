@@ -2233,8 +2233,9 @@ impl<'hir> LoweringContext<'_, 'hir> {
         hir::FnRetTy::Return(self.arena.alloc(opaque_ty))
     }
 
-    /// The bound of the future that a `#[durable] async fn` returns: `Durable<Refs = Owned>`, or only
-    /// `Durable` if it may get references from outside.
+    /// The bound of the future that a `#[durable] async fn` returns: `Durable<Refs = Owned>`,
+    /// `Durable<Refs = External>` if an argument is a reference, or only `Durable` if that depends on
+    /// what the types of the arguments are.
     ///
     /// This is not an auto trait, so it does not leak through the opaque type and callers can only
     /// rely on it if it is an explicit bound. This makes `#[durable]` a promise which is checked where
@@ -2253,12 +2254,19 @@ impl<'hir> LoweringContext<'_, 'hir> {
         }
         self.tcx.lang_items().durable_trait()?;
 
-        let args = (!self.may_have_reference_arguments(decl)).then(|| {
-            let owned = self.make_lang_item_qpath(LangItem::DurableRefsOwned, span, None);
-            let owned = self.arena.alloc(self.ty(span, hir::TyKind::Path(owned)));
+        let refs = if decl.inputs.iter().any(|param| matches!(param.ty.kind, TyKind::Ref(..))) {
+            Some(LangItem::DurableRefsExternal)
+        } else if !self.may_have_reference_arguments(decl) {
+            Some(LangItem::DurableRefsOwned)
+        } else {
+            None
+        };
+        let args = refs.map(|refs| {
+            let refs = self.make_lang_item_qpath(refs, span, None);
+            let refs = self.arena.alloc(self.ty(span, hir::TyKind::Path(refs)));
             &*self.arena.alloc(hir::GenericArgs {
                 args: &[],
-                constraints: arena_vec![self; self.assoc_ty_binding(sym::Refs, span, owned)],
+                constraints: arena_vec![self; self.assoc_ty_binding(sym::Refs, span, refs)],
                 parenthesized: hir::GenericArgsParentheses::No,
                 span_ext: DUMMY_SP,
             })
