@@ -71,6 +71,75 @@ struct Variant<'tcx> {
     dependent_flags: Vec<(Place<'tcx>, usize)>,
 }
 
+fn durable_layout<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    coroutine_def_id: DefId,
+    args: CoroutineArgs<TyCtxt<'tcx>>,
+) -> &'tcx DurableLayout {
+    // Futures of an async closure have another body if they come from `FnOnce`, see
+    // `TyCtxt::coroutine_layout`.
+    let identity_ty = tcx.type_of(coroutine_def_id).instantiate_identity().skip_norm_wip();
+    let ty::Coroutine(_, identity_args) = identity_ty.kind() else {
+        bug!("durable coroutine of type `{identity_ty}`");
+    };
+    let body = if args.kind_ty() == identity_args.as_coroutine().kind_ty() {
+        tcx.optimized_mir(coroutine_def_id)
+    } else {
+        tcx.optimized_mir(tcx.coroutine_by_move_body_def_id(coroutine_def_id))
+    };
+    let Some(layout) = body.coroutine.as_ref().and_then(|info| info.durable_layout.as_ref()) else {
+        span_bug!(body.span, "durable coroutine without durable layout");
+    };
+    layout
+}
+
+/// The path of the function together with its generic arguments, unless the user gave it another name.
+/// Async blocks and async closures are named after the item that they are in. This must not contain
+/// anything that depends on how the program is built.
+fn function_name<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    coroutine_def_id: DefId,
+    args: CoroutineArgs<TyCtxt<'tcx>>,
+) -> String {
+    let anonymous_name = durable_layout(tcx, coroutine_def_id, args).anonymous_name;
+    let named_def_id = match anonymous_name {
+        Some(_) => tcx.typeck_root_def_id(coroutine_def_id),
+        None => tcx.coroutine_source_def_id(coroutine_def_id),
+    };
+    let mut name = match find_attr!(tcx, named_def_id, Durable(_, name) => *name).flatten() {
+        Some(name) => name.to_string(),
+        None => tcx.def_path_str(named_def_id),
+    };
+    if let Some(anonymous_name) = anonymous_name {
+        name.push_str(&format!("::{anonymous_name}"));
+    }
+    let args = args.parent_args().iter().copied().filter(|arg| arg.as_region().is_none());
+    let args = args.map(|arg| generic_arg_name(tcx, arg)).join(", ");
+    if !args.is_empty() {
+        name.push_str(&format!("<{args}>"));
+    }
+    name
+}
+
+/// The types of async blocks and async closures are usually printed with the path of the source file
+/// and a line number. Uses the names of the futures instead if they are durable.
+fn generic_arg_name<'tcx>(tcx: TyCtxt<'tcx>, arg: ty::GenericArg<'tcx>) -> String {
+    let mut name = arg.to_string();
+    // Outer types come first, so what is left of inner ones is not a part of a name already.
+    for ty in arg.walk().filter_map(|arg| arg.as_type()) {
+        if let ty::Coroutine(def_id, args) = ty.kind()
+            && tcx.coroutine_is_durable(def_id)
+            && tcx.is_closure_like(tcx.coroutine_source_def_id(def_id))
+        {
+            let ty_name = ty.to_string();
+            if name.contains(&ty_name) {
+                name = name.replace(&ty_name, &function_name(tcx, def_id, args.as_coroutine()));
+            }
+        }
+    }
+    name
+}
+
 struct DurableShimBuilder<'tcx> {
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
@@ -278,12 +347,7 @@ impl<'tcx> DurableShimBuilder<'tcx> {
     }
 
     fn durable_layout(&self) -> &'tcx DurableLayout {
-        let body = self.tcx.optimized_mir(self.coroutine_def_id);
-        let Some(layout) = body.coroutine.as_ref().and_then(|info| info.durable_layout.as_ref())
-        else {
-            span_bug!(body.span, "durable coroutine without durable layout");
-        };
-        layout
+        durable_layout(self.tcx, self.coroutine_def_id, self.args)
     }
 
     /// Everything that has to be saved, for all variants except for the poisoned one.
@@ -356,23 +420,11 @@ impl<'tcx> DurableShimBuilder<'tcx> {
         variants
     }
 
-    /// The path of the function together with its generic arguments, unless the user gave it another
-    /// name. This must not contain anything that depends on how the program is built.
     fn function_name(&self) -> Operand<'tcx> {
         let tcx = self.tcx;
-        let fn_def_id = tcx.parent(self.coroutine_def_id);
-        let name = with_resolve_crate_name!(with_no_trimmed_paths!(with_no_visible_paths!({
-            let mut name = match find_attr!(tcx, fn_def_id, Durable(_, name) => *name).flatten() {
-                Some(name) => name.to_string(),
-                None => tcx.def_path_str(fn_def_id),
-            };
-            let args = self.args.parent_args().iter().filter(|arg| arg.as_region().is_none());
-            let args = args.map(|arg| arg.to_string()).join(", ");
-            if !args.is_empty() {
-                name.push_str(&format!("<{args}>"));
-            }
-            name
-        })));
+        let name = with_resolve_crate_name!(with_no_trimmed_paths!(with_no_visible_paths!(
+            function_name(tcx, self.coroutine_def_id, self.args)
+        )));
         self.str_const(&name)
     }
 

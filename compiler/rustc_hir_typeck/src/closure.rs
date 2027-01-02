@@ -282,7 +282,29 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             false,
         );
 
+        self.require_durable_coroutine(closure, expr_span, closure_ty);
+
         closure_ty
+    }
+
+    /// `#[durable]` is a promise that the future can be saved, which is checked where the future is
+    /// defined. For an `async fn` this is a bound of the opaque type that it returns. Async blocks
+    /// and async closures have no such type, so the coroutine itself has to be `Durable`.
+    fn require_durable_coroutine(
+        &self,
+        closure: &hir::Closure<'tcx>,
+        span: Span,
+        coroutine_ty: Ty<'tcx>,
+    ) {
+        if let hir::ClosureKind::Coroutine(hir::CoroutineKind::Desugared(
+            _,
+            hir::CoroutineSource::Block | hir::CoroutineSource::Closure,
+        )) = closure.kind
+            && self.tcx.coroutine_is_durable(closure.def_id.to_def_id())
+            && let Some(durable_trait) = self.tcx.lang_items().durable_trait()
+        {
+            self.register_bound(coroutine_ty, durable_trait, self.misc(span));
+        }
     }
 
     /// Given the expected type, figures out what it can about this closure we

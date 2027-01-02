@@ -1281,18 +1281,28 @@ impl<'tcx> TyCtxt<'tcx> {
         self.coroutine_kind(def_id).expect("expected a coroutine").movability()
     }
 
-    /// Returns `true` if `def_id` is the coroutine of a `#[durable] async fn`.
+    /// Returns `true` if `def_id` is the coroutine of a `#[durable]` `async fn`, async block or async
+    /// closure.
     ///
     /// Such a coroutine is movable, unlike all other coroutines of async constructs. It implements
     /// the `Durable` lang trait if everything that it stores does.
     pub fn coroutine_is_durable(self, def_id: DefId) -> bool {
         matches!(
             self.coroutine_kind(def_id),
+            Some(hir::CoroutineKind::Desugared(hir::CoroutineDesugaring::Async, _))
+        ) && find_attr!(self, self.coroutine_source_def_id(def_id), Durable(..))
+    }
+
+    /// Returns what the user wrote to get the coroutine of `def_id`: the function or closure that
+    /// returns it, or the coroutine itself if it is a block. That is where its attributes are.
+    pub fn coroutine_source_def_id(self, def_id: DefId) -> DefId {
+        match self.coroutine_kind(def_id) {
             Some(hir::CoroutineKind::Desugared(
-                hir::CoroutineDesugaring::Async,
-                hir::CoroutineSource::Fn
-            ))
-        ) && find_attr!(self, self.parent(def_id), Durable(..))
+                _,
+                hir::CoroutineSource::Fn | hir::CoroutineSource::Closure,
+            )) => self.parent(def_id),
+            _ => def_id,
+        }
     }
 
     /// Returns `true` if the node pointed to by `def_id` is a coroutine for an async construct.

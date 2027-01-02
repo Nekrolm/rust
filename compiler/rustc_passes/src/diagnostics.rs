@@ -86,11 +86,11 @@ pub(crate) struct BothOptimizeNoneAndInline {
 }
 
 #[derive(Diagnostic)]
-#[diag("`#[durable]` can only be applied to `async fn`")]
+#[diag("`#[durable]` can only be applied to `async fn`, async blocks and async closures")]
 pub(crate) struct DurableNotAsync {
     #[primary_span]
     pub attr_span: Span,
-    #[label("not an `async fn`")]
+    #[label("not `async`")]
     pub span: Span,
 }
 

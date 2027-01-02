@@ -1384,7 +1384,14 @@ fn build_construct_coroutine_by_move_shim<'tcx>(
             // The only situation where it's possible is when we capture immuatable references,
             // since those don't need to be reborrowed with the closure's env lifetime. Since
             // references are always `Copy`, just emit a copy.
-            if !matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Not)) {
+            // Futures of durable closures do not borrow from the closure, but copy what they need. So
+            // these only implement `Fn` if everything they capture is `Copy`.
+            let is_copied = tcx.coroutine_is_durable(coroutine_def_id)
+                && tcx.type_is_copy_modulo_regions(
+                    ty::TypingEnv::post_analysis_no_rigid_aliases(tcx, coroutine_closure_def_id),
+                    ty,
+                );
+            if !matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Not)) && !is_copied {
                 // This copy is only sound if it's a `&T`. This may be
                 // reachable e.g. when eagerly computing the `Fn` instance
                 // of an async closure that doesn't borrowck.

@@ -4,6 +4,8 @@ use rustc_abi::{ExternAbi, FIRST_VARIANT, Size};
 use rustc_attr_ir::InlineAttr;
 use rustc_attr_ir::lang_items::LangItem;
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
+use rustc_hir::def::DefKind;
+use rustc_hir::def_id::DefId;
 use rustc_index::IndexVec;
 use rustc_index::bit_set::DenseBitSet;
 use rustc_infer::infer::TyCtxtInferExt;
@@ -593,6 +595,16 @@ impl<'a, 'tcx> TypeChecker<'a, 'tcx> {
         self.failures.push((location, msg.into()));
     }
 
+    /// Whether this is the body of the coroutine `def_id`, or its by-move body, before it is
+    /// transformed into a state machine.
+    fn is_untransformed_body_of(&self, def_id: DefId) -> bool {
+        let body_def_id = self.caller_body.source.def_id();
+        let is_body = body_def_id == def_id
+            || self.tcx.def_kind(body_def_id) == DefKind::SyntheticCoroutineBody
+                && self.tcx.coroutine_for_closure(self.tcx.parent(body_def_id)) == def_id;
+        is_body && self.caller_body.coroutine_layout_raw().is_none()
+    }
+
     /// Check if src can be assigned into dest.
     /// This is not precise, it will accept some incorrect assignments.
     fn mir_assign_valid_types(&self, src: Ty<'tcx>, dest: Ty<'tcx>) -> bool {
@@ -810,8 +822,7 @@ impl<'a, 'tcx> Visitor<'tcx> for TypeChecker<'a, 'tcx> {
                                 .instantiate(self.tcx, args)
                                 .skip_norm_wip()
                         } else if self.tcx.coroutine_is_durable(def_id)
-                            && (def_id != self.caller_body.source.def_id()
-                                || self.caller_body.coroutine_layout_raw().is_some())
+                            && !self.is_untransformed_body_of(def_id)
                         {
                             self.fail(
                                 location,

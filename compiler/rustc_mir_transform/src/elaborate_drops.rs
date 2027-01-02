@@ -53,7 +53,7 @@ impl<'tcx> crate::MirPass<'tcx> for ElaborateDrops {
     fn run_pass(&self, tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
         debug!("elaborate_drops({:?} @ {:?})", body.source, body.span);
         let typing_env = body.typing_env(tcx);
-        // This adds guards to some drops of durable coroutines.
+        // This moves the upvars of durable coroutines, and adds guards to some of their drops.
         let mut durable_init_state = coroutine::compute_durable_init_state(tcx, body);
         // For types that do not need dropping, the behaviour is trivial. So we only need to track
         // init/uninit for types that do need dropping.

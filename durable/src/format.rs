@@ -132,6 +132,12 @@ fn is_ambiguous(name: &str) -> bool {
     name.contains(['#', '@'])
 }
 
+/// Whether this is, or refers to, one of several async blocks without a name in the same function,
+/// like `f::{async block}#1`.
+fn is_numbered_function(function: &str) -> bool {
+    function.contains("}#")
+}
+
 impl<'a> Reader<'a> {
     pub(crate) fn new(snapshot: &'a [u8], allow_changes: bool) -> Result<Self, Error> {
         let mut reader = Reader { rest: snapshot, frames: Vec::new(), allow_changes };
@@ -302,6 +308,12 @@ fn restore_header(src: &mut Reader<'_>, function: &'static str, source: u128) ->
     let is_changed = src.take(len)? != source.to_be_bytes();
     if is_changed && !src.allow_changes {
         return Err(Error::SourceChanged { function: function.to_owned() });
+    }
+    if is_changed && is_numbered_function(function) {
+        return Err(Error::AmbiguousName {
+            function: function.to_owned(),
+            name: function.to_owned(),
+        });
     }
     let state = src.read_text()?;
     if is_changed && is_ambiguous(state) {
