@@ -27,25 +27,29 @@ async fn parent(outside: &u32, pair: (String, u32)) -> usize {
     sum + values.len()
 }
 
+#[durable(name = "root")]
+async fn root(outside: u32) -> usize {
+    parent(&outside, ("abc".to_owned(), 1)).await
+}
+
+/// The tokens of a suspended `root`, given those of `parent`.
+fn in_root(parent: &[Token]) -> Vec<Token> {
+    let start = [header("root", "parent"), field("outside"), Token::Int(5), field("<awaited>")];
+    [&start, parent, &[Token::End]].concat()
+}
+
 fn main() {
-    let outside = 5;
-    let mut future = Box::pin(parent(&outside, ("abc".to_owned(), 1)));
+    let mut future = Box::pin(root(5));
     assert_eq!(
         save_tokens(&mut future),
-        [
-            header("parent", "<start>"),
-            field("pair"),
-            str("abc"),
-            Token::Int(1),
-            Token::End,
-        ],
+        [header("root", "<start>"), field("outside"), Token::Int(5), Token::End],
     );
 
     // `unused` still has to be dropped later. `first` is not needed anymore.
     assert!(poll(&mut future).is_pending());
     assert_eq!(
         save_tokens(&mut future),
-        [
+        in_root(&[
             header("parent", "child#1"),
             field("pair"),
             str("abc"),
@@ -64,7 +68,7 @@ fn main() {
             Token::End,
             reference("outside", "outside"),
             Token::End,
-        ],
+        ]),
     );
 
     // `values` is the name of a reference to a temporary.
@@ -80,9 +84,10 @@ fn main() {
         Token::End,
         reference("values", "<temp>"),
         Token::End,
+        Token::End,
     ];
     assert!(tokens.ends_with(&child), "{tokens:#?}");
 
     assert!(poll(&mut future).is_ready());
-    assert_eq!(save_tokens(&mut future), [header("parent", "<done>"), Token::End]);
+    assert_eq!(save_tokens(&mut future), [header("root", "<done>"), Token::End]);
 }

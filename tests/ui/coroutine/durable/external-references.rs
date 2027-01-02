@@ -1,5 +1,5 @@
-// References among the arguments of a `#[durable]` future are not saved. They come from the
-// future that takes the place of the restored one, or from the durable future that awaits it.
+// References among the arguments of a `#[durable]` future are not saved. They come from the durable
+// future that awaits it.
 //@ edition: 2024
 //@ aux-build: durable_rt.rs
 //@ aux-build: durable_dep.rs
@@ -15,19 +15,43 @@
 extern crate durable_dep;
 extern crate durable_rt;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use durable_rt::*;
 
+#[derive(Clone)]
 struct Inner {
     rate: u32,
     name: Option<String>,
 }
 
-// This is not durable, and does not have to be.
+#[derive(Clone)]
 struct Shop {
     inner: Inner,
-    calls: Cell<u32>,
+    calls: Rc<Cell<u32>>,
+}
+
+thread_local! {
+    static CURRENT: RefCell<Option<Shop>> = const { RefCell::new(None) };
+}
+
+// A resource that is not saved. A restored future gets the current one instead.
+unsafe impl Durable for Shop {
+    type Refs = Owned;
+
+    unsafe fn save(_: *const Self, _: &mut dyn Sink) -> Result<(), Error> {
+        Ok(())
+    }
+
+    unsafe fn restore(slot: *mut Self, _: &mut dyn Source) -> Result<(), Error> {
+        unsafe { slot.write(CURRENT.with_borrow(|shop| shop.clone().unwrap())) };
+        Ok(())
+    }
+
+    unsafe fn attach(_: *mut Self) -> Result<(), Error> {
+        Ok(())
+    }
 }
 
 impl Shop {
@@ -61,17 +85,41 @@ impl Shop {
 
 #[derive(Clone, Copy)]
 struct Ctx<'a> {
-    shop: &'a Shop,
+    inner: &'a Inner,
     factor: u32,
 }
 
 // The context is a value that consists of references.
 #[durable]
 async fn with_context(ctx: Ctx<'_>, text: &'static str) -> String {
-    let shop = ctx.shop;
-    let total = shop.total(vec![ctx.factor]).await;
+    let inner = ctx.inner;
     yield_now().await;
-    format!("{text} {total} {}", ctx.factor)
+    let rate = &inner.rate;
+    yield_now().await;
+    format!("{text} {rate} {}", ctx.factor)
+}
+
+const CONTEXT: Ctx<'static> = Ctx { inner: &Inner { rate: 3, name: None }, factor: 7 };
+
+// These own what the references above point to.
+#[durable]
+async fn price(shop: Shop) -> u32 {
+    shop.price(&2).await
+}
+
+#[durable]
+async fn total(shop: Shop, counts: Vec<u32>) -> String {
+    shop.total(counts).await
+}
+
+#[durable]
+async fn constant_context() -> String {
+    with_context(CONTEXT, "x").await
+}
+
+#[durable]
+async fn compare() -> bool {
+    generic(&1, &2).await
 }
 
 // The type of `log(..)` does not show that it contains a reference.
@@ -143,13 +191,13 @@ async fn in_other_crate(text: String) -> usize {
 fn main() {
     let shop = Shop {
         inner: Inner { rate: 3, name: Some("tea".to_owned()) },
-        calls: Cell::new(0),
+        calls: Rc::new(Cell::new(0)),
     };
-    assert_eq!(check_round_trips(|| shop.price(&2)), 2);
-    assert_eq!(check_round_trips(|| shop.total(vec![1, 2])), 5);
-    let ctx = Ctx { shop: &shop, factor: 7 };
-    assert_eq!(check_round_trips(|| with_context(ctx, "x")), 4);
-    assert_eq!(check_round_trips(|| generic(&1, &2)), 1);
+    CURRENT.set(Some(shop.clone()));
+    assert_eq!(check_round_trips(|| price(shop.clone())), 2);
+    assert_eq!(check_round_trips(|| total(shop.clone(), vec![1, 2])), 5);
+    assert_eq!(check_round_trips(constant_context), 2);
+    assert_eq!(check_round_trips(compare), 1);
     assert_eq!(check_round_trips(hidden_reference), 2);
     assert_eq!(check_round_trips(|| created_early(true)), 2);
     assert_eq!(check_round_trips(|| created_early(false)), 3);
@@ -160,23 +208,23 @@ fn main() {
     assert_eq!(check_round_trips(|| in_other_crate("abc".to_owned())), 1);
 
     // A restored future uses the references that it gets then.
-    let other = Shop { inner: Inner { rate: 100, name: None }, calls: Cell::new(0) };
-    let mut future = Box::pin(shop.total(vec![1, 2]));
+    let calls = Rc::new(Cell::new(0));
+    let other = Shop { inner: Inner { rate: 100, name: None }, calls: calls.clone() };
+    CURRENT.set(Some(other));
+    let mut future = Box::pin(total(shop.clone(), vec![1, 2]));
     for _ in 0..3 {
         assert!(poll(&mut future).is_pending());
     }
     let tokens = save(&mut future).unwrap();
-    drop(future);
-    let mut future = restore(other.total(vec![]), tokens).unwrap();
-    assert_eq!(finish(future.as_mut()), "203");
-    assert_eq!(other.calls.get(), 1);
+    assert_eq!(finish(restore(total(shop.clone(), vec![]), tokens).unwrap()), "203");
+    assert_eq!(calls.get(), 1);
 
     // It must be the same variant of an enum, though.
-    let mut future = Box::pin(shop.total(vec![]));
+    let mut future = Box::pin(total(shop.clone(), vec![]));
     assert!(poll(&mut future).is_pending());
     let tokens = save(&mut future).unwrap();
     assert_eq!(
-        restore(other.total(vec![]), tokens).err(),
+        restore(total(shop, vec![]), tokens).err(),
         Some(Error::ReferenceChanged("self.inner.name.Some.0".to_owned())),
     );
 }

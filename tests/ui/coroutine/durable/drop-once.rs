@@ -85,7 +85,7 @@ async fn outer(a: Tracked, b: Tracked, consume: bool) {
     drop(c);
 }
 
-fn make(consume: bool) -> impl Future<Output = ()> + Durable {
+fn make(consume: bool) -> impl Future<Output = ()> + Durable<Refs = Owned> {
     outer(Tracked::new(0), Tracked::new(1), consume)
 }
 

@@ -47,7 +47,7 @@ async fn conditional(name: String, consume: bool) -> usize {
 /// Sorts the fields, because their order does not matter.
 fn sorted<P>(future: &mut Pin<P>) -> Vec<(String, Vec<Token>)>
 where
-    P: DerefMut<Target: Durable>,
+    P: DerefMut<Target: Durable<Refs = Owned>>,
 {
     let tokens = save_tokens(future);
     let mut depth = 0;
@@ -72,7 +72,7 @@ where
 
 fn expect<P>(future: &mut Pin<P>, header: Token, fields: &[(&str, &[Token])])
 where
-    P: DerefMut<Target: Durable>,
+    P: DerefMut<Target: Durable<Refs = Owned>>,
 {
     let mut expected = vec![(String::new(), vec![header])];
     expected.extend(fields.iter().map(|(name, tokens)| (name.to_string(), tokens.to_vec())));
