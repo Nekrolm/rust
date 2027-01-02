@@ -2196,33 +2196,8 @@ impl<'tcx> SelectionContext<'_, 'tcx> {
     /// solver.
     fn durable_conditions(&mut self, self_ty: Ty<'tcx>) -> ty::Binder<'tcx, Vec<Ty<'tcx>>> {
         match self_ty.kind() {
-            // Upvars are saved one by one, so there is no need for tuples to be `Durable`.
-            ty::Coroutine(def_id, args) => {
-                let mut tys = args.as_coroutine().upvar_tys().to_vec();
-                tys.push(Ty::new_coroutine_witness_for_coroutine(self.tcx(), def_id, args));
-                ty::Binder::dummy(tys)
-            }
-
-            ty::CoroutineWitness(def_id, args) => self
-                .tcx()
-                .coroutine_hidden_types(def_id)
-                .instantiate(self.tcx(), args)
-                .skip_norm_wip()
-                .map_bound(|witness| witness.types.to_vec()),
-
-            _ => bug!("asked to assemble builtin `Durable` of unexpected type: {:?}", self_ty),
-        }
-    }
-
-    /// The types which have to be `DurablePinned` for a built-in `DurablePinned` or `DurableOwned` impl
-    /// to apply.
-    ///
-    /// NOTE: Keep this in sync with `instantiate_constituent_tys_for_durable_pinned_trait` in the new
-    /// solver.
-    fn durable_pinned_conditions(&mut self, self_ty: Ty<'tcx>) -> ty::Binder<'tcx, Vec<Ty<'tcx>>> {
-        match self_ty.kind() {
-            // This includes the upvars. Which of them have to be saved depends on their types in the
-            // generic signature, so it has to be decided before they are instantiated.
+            // This includes the upvars. Which of them have to be saved depends on their generic
+            // types, so it has to be decided before they are instantiated.
             ty::Coroutine(def_id, args) => self
                 .tcx()
                 .coroutine_durable_types(def_id)
@@ -2230,7 +2205,7 @@ impl<'tcx> SelectionContext<'_, 'tcx> {
                 .skip_norm_wip()
                 .map_bound(|witness| witness.types.to_vec()),
 
-            _ => bug!("asked to assemble builtin `DurablePinned` of unexpected type: {self_ty:?}"),
+            _ => bug!("asked to assemble builtin `Durable` of unexpected type: {self_ty:?}"),
         }
     }
 

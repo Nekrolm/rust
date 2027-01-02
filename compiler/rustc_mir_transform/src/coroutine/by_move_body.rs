@@ -166,8 +166,8 @@ pub(crate) fn coroutine_by_move_body_def_id<'tcx>(
             // *peel* a deref off of the place when it shows up in the MIR body.
             // Luckily, by construction this is always possible.
             let peel_deref = if child_capture.is_by_ref() {
-                // This would turn a borrow of the parent into a self-borrow, which a movable
-                // coroutine may only have while it is running. Nothing has checked that.
+                // This would turn a reference from outside into a value that has to be saved. Nothing
+                // has checked that this is possible, and both are not restored in the same way.
                 assert!(
                     parent_capture.is_by_ref()
                         || !tcx.coroutine_is_durable(coroutine_def_id.to_def_id()),

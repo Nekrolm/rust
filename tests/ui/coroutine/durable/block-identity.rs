@@ -8,10 +8,12 @@
 
 extern crate durable_rt;
 
+use std::pin::pin;
+
 use durable_rt::*;
 
-fn function(future: &impl Durable) -> String {
-    let Token::Header { function, .. } = save(future).unwrap().swap_remove(0) else {
+fn function(future: impl Durable) -> String {
+    let Token::Header { function, .. } = save(&mut pin!(future)).unwrap().swap_remove(0) else {
         unreachable!()
     };
     function
@@ -37,24 +39,24 @@ fn several() -> [String; 5] {
         async || {};
         let block = #[durable]
         async {};
-        (function(&closure()), function(&block))
+        (function(closure()), function(block))
     })();
     let named = #[durable(name = "named")]
     async {};
     let last = #[durable]
     async {};
-    [function(&first), closure, in_closure, function(&named), function(&last)]
+    [function(first), closure, in_closure, function(named), function(last)]
 }
 
 struct Type<T>(T);
 
-impl<T: Durable> Type<T> {
-    fn method<U: Durable>(x: U) -> [String; 2] {
+impl<T: Durable<Refs = Owned>> Type<T> {
+    fn method<U: Durable<Refs = Owned>>(x: U) -> [String; 2] {
         let block = #[durable]
         async move { x };
         let named = #[durable(name = "generic")]
         async {};
-        [function(&block), function(&named)]
+        [function(block), function(named)]
     }
 }
 
@@ -62,7 +64,7 @@ impl<T: Durable> Type<T> {
 async fn in_named() -> String {
     let inner = #[durable]
     async {};
-    function(&inner)
+    function(inner)
 }
 
 macro_rules! block {
@@ -75,14 +77,14 @@ macro_rules! block {
     };
 }
 
-fn source(future: &impl Durable) -> u128 {
-    let Token::Header { source, .. } = save(future).unwrap()[0] else { unreachable!() };
+fn source(future: impl Durable) -> u128 {
+    let Token::Header { source, .. } = save(&mut pin!(future)).unwrap()[0] else { unreachable!() };
     source
 }
 
 fn main() {
-    assert_eq!(function(&one()), "block_identity::one::{async block}");
-    assert_eq!(function(&closure()), "block_identity::closure::{async closure}");
+    assert_eq!(function(one()), "block_identity::one::{async block}");
+    assert_eq!(function(closure()), "block_identity::closure::{async closure}");
     assert_eq!(
         several(),
         [
@@ -109,16 +111,17 @@ fn main() {
     };
     let c = #[durable(name = "c")]
     async { 2u32 };
-    assert_eq!(source(&a), source(&b));
-    assert_ne!(source(&a), source(&c));
+    let a = source(a);
+    assert_eq!(a, source(b));
+    assert_ne!(a, source(c));
 
     // For macros it covers the arguments as well.
-    assert_ne!(source(&block!(1u32)), source(&block!(2u32)));
+    assert_ne!(source(block!(1u32)), source(block!(2u32)));
     assert_eq!(check_round_trips(|| block!(1u32)), 1);
 
     let closure = #[durable(name = "d")]
     async |x: u32| x;
     let other = #[durable(name = "d")]
     async |x: u64| x;
-    assert_ne!(source(&closure(1)), source(&other(1)));
+    assert_ne!(source(closure(1)), source(other(1)));
 }

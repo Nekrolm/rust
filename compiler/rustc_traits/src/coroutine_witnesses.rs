@@ -4,6 +4,7 @@ use rustc_infer::infer::canonical::query_response::make_query_region_constraints
 use rustc_infer::traits::{Obligation, ObligationCause};
 use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt, fold_regions};
 use rustc_span::def_id::DefId;
+use rustc_span::span_bug;
 use rustc_trait_selection::traits::{ObligationCtxt, with_replaced_escaping_bound_vars};
 
 /// Return the set of types that should be taken into account when checking
@@ -22,7 +23,7 @@ pub(crate) fn coroutine_hidden_types<'tcx>(
     bind_witness_types(tcx, def_id, tys)
 }
 
-/// Like [`coroutine_hidden_types`], but for the `DurablePinned` trait only, and including the upvars.
+/// Like [`coroutine_hidden_types`], but for the `Durable` trait only, and including the upvars.
 pub(crate) fn coroutine_durable_types<'tcx>(
     tcx: TyCtxt<'tcx>,
     def_id: DefId,
@@ -34,24 +35,24 @@ pub(crate) fn coroutine_durable_types<'tcx>(
         .filter(|decl| !decl.ignore_for_durable)
         .map(|decl| decl.ty);
 
-    let fn_def_id = tcx.parent(def_id);
-    let args = tcx
-        .fn_sig(fn_def_id)
-        .instantiate_identity()
-        .skip_norm_wip()
-        .skip_binder()
-        .inputs()
+    let upvars = coroutine_upvar_tys(tcx, def_id)
         .iter()
-        .zip(tcx.durable_external_args(fn_def_id))
+        .zip(tcx.coroutine_external_upvars(def_id))
         .filter(|&(_, is_external)| !is_external)
-        .map(|(&ty, _)| fold_regions(tcx, ty, |_, _| tcx.lifetimes.re_erased));
-    bind_witness_types(tcx, def_id, args.chain(locals))
+        .map(|(ty, _)| fold_regions(tcx, ty, |_, _| tcx.lifetimes.re_erased));
+    bind_witness_types(tcx, def_id, upvars.chain(locals))
 }
 
-pub(crate) fn durable_external_args<'tcx>(tcx: TyCtxt<'tcx>, fn_def_id: DefId) -> Vec<bool> {
-    let typing_env = ty::TypingEnv::non_body_analysis(tcx, fn_def_id);
-    let sig = tcx.fn_sig(fn_def_id).instantiate_identity().skip_norm_wip();
-    let sig = tcx.erase_and_anonymize_regions(tcx.instantiate_bound_regions_with_erased(sig));
+fn coroutine_upvar_tys<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> &'tcx ty::List<Ty<'tcx>> {
+    let coroutine_ty = tcx.type_of(def_id).instantiate_identity().skip_norm_wip();
+    let ty::Coroutine(_, args) = coroutine_ty.kind() else {
+        span_bug!(tcx.def_span(def_id), "expected a coroutine, got `{coroutine_ty}`");
+    };
+    args.as_coroutine().upvar_tys()
+}
+
+pub(crate) fn durable_external_args<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> Vec<bool> {
+    let typing_env = ty::TypingEnv::non_body_analysis(tcx, def_id);
     let is_external = |ty: Ty<'tcx>| {
         // These do not change, so a future that is restored can use what its arguments are then. That
         // would not work for other types which contain references, like iterators.
@@ -60,7 +61,16 @@ pub(crate) fn durable_external_args<'tcx>(tcx: TyCtxt<'tcx>, fn_def_id: DefId) -
                 && tcx.type_is_copy_modulo_regions(typing_env, ty)
                 && ty.is_freeze(tcx, typing_env)
     };
-    sig.inputs().iter().copied().map(is_external).collect()
+    let tys = if tcx.is_closure_like(def_id) {
+        tcx.erase_and_anonymize_regions(coroutine_upvar_tys(tcx, def_id))
+    } else {
+        // The signature is known before anything about the body.
+        let sig = tcx.fn_sig(def_id).instantiate_identity().skip_norm_wip();
+        let sig = tcx.instantiate_bound_regions_with_erased(sig);
+        tcx.erase_and_anonymize_regions(sig).inputs_and_output
+    };
+    let num_args = if tcx.is_closure_like(def_id) { tys.len() } else { tys.len() - 1 };
+    tys.iter().take(num_args).map(is_external).collect()
 }
 
 fn bind_witness_types<'tcx>(

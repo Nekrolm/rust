@@ -1,0 +1,116 @@
+error[E0277]: the trait bound `NotDurable: durable_rt::Durable` is not satisfied in `{async fn body of local()}`
+  --> $DIR/references-not-durable.rs:17:17
+   |
+LL |   async fn local() {
+   |  _________________^-
+   | |                 |
+   | |                 unsatisfied trait bound
+LL | |
+LL | |     let value = NotDurable;
+LL | |     let r = &value;
+LL | |     yield_now().await;
+LL | |     drop::<&NotDurable>(r);
+LL | | }
+   | |_- within this `{async fn body of local()}`
+   |
+help: within `{async fn body of local()}`, the trait `durable_rt::Durable` is not implemented for `NotDurable`
+  --> $DIR/references-not-durable.rs:14:1
+   |
+LL | struct NotDurable;
+   | ^^^^^^^^^^^^^^^^^
+note: future does not implement `durable_rt::Durable` as this value is used across an await
+  --> $DIR/references-not-durable.rs:21:17
+   |
+LL |     let value = NotDurable;
+   |         ----- has type `NotDurable` which does not implement `durable_rt::Durable`
+LL |     let r = &value;
+LL |     yield_now().await;
+   |                 ^^^^^ await occurs here, with `value` maybe used later
+
+error[E0277]: the trait bound `NotDurable: durable_rt::Durable` is not satisfied in `{async fn body of argument()}`
+  --> $DIR/references-not-durable.rs:26:37
+   |
+LL |   async fn argument(value: NotDurable) {
+   |  _____________________________________^-
+   | |                                     |
+   | |                                     unsatisfied trait bound
+LL | |
+LL | |     yield_now().await;
+LL | |     drop(value);
+LL | | }
+   | |_- within this `{async fn body of argument()}`
+   |
+help: within `{async fn body of argument()}`, the trait `durable_rt::Durable` is not implemented for `NotDurable`
+  --> $DIR/references-not-durable.rs:14:1
+   |
+LL | struct NotDurable;
+   | ^^^^^^^^^^^^^^^^^
+note: future does not implement `durable_rt::Durable` as this value is used across an await
+  --> $DIR/references-not-durable.rs:28:17
+   |
+LL | async fn argument(value: NotDurable) {
+   |                   ----- has type `NotDurable` which does not implement `durable_rt::Durable`
+LL |
+LL |     yield_now().await;
+   |                 ^^^^^ await occurs here, with `value` maybe used later
+
+error[E0271]: type mismatch resolving `<impl Future<Output = u32> + Durable as Durable>::Refs == Owned`
+  --> $DIR/references-not-durable.rs:66:18
+   |
+LL |     assert_owned(by_ref(&NotDurable));
+   |     ------------ ^^^^^^^^^^^^^^^^^^^ expected `Owned`, found associated type
+   |     |
+   |     required by a bound introduced by this call
+   |
+   = note:       expected struct `durable_rt::Owned`
+           found associated type `<impl Future<Output = u32> + durable_rt::Durable as durable_rt::Durable>::Refs`
+note: required by a bound in `assert_owned`
+  --> $DIR/references-not-durable.rs:58:28
+   |
+LL | fn assert_owned<T: Durable<Refs = Owned>>(_: T) {}
+   |                            ^^^^^^^^^^^^ required by this bound in `assert_owned`
+help: consider constraining the associated type `<impl Future<Output = u32> + durable_rt::Durable as durable_rt::Durable>::Refs` to `durable_rt::Owned`
+   |
+LL | async fn by_ref(value: &NotDurable) -> u32<Refs = durable_rt::Owned> {
+   |                                           ++++++++++++++++++++++++++
+
+error: `T` may depend on references from outside, so a `#[durable]` future cannot store it
+  --> $DIR/references-not-durable.rs:42:30
+   |
+LL | async fn generic<T: Durable>(value: T) {
+   |                              ^^^^^
+   |
+   = note: only arguments and captures that are references can be provided again when a future is restored. The associated type `Refs` of `T` has to be `Owned`
+
+error: `T` may depend on references from outside, so a `#[durable]` future cannot store it
+  --> $DIR/references-not-durable.rs:48:38
+   |
+LL | async fn never_suspended<T: Durable>(value: T) {
+   |                                      ^^^^^
+   |
+   = note: only arguments and captures that are references can be provided again when a future is restored. The associated type `Refs` of `T` has to be `Owned`
+
+error[E0271]: type mismatch resolving `<{async block@references-not-durable.rs:71:29} as Durable>::Refs == Owned`
+  --> $DIR/references-not-durable.rs:71:5
+   |
+LL |     assert_owned(#[durable] async { drop(&value) });
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `Owned`, found `External`
+   |
+note: required by a bound in `assert_owned`
+  --> $DIR/references-not-durable.rs:58:28
+   |
+LL | fn assert_owned<T: Durable<Refs = Owned>>(_: T) {}
+   |                            ^^^^^^^^^^^^ required by this bound in `assert_owned`
+
+error: `{async fn body of by_ref()}` may depend on references from outside, so a `#[durable]` future cannot store it
+  --> $DIR/references-not-durable.rs:76:9
+   |
+LL |     let future = by_ref(&value);
+   |         ^^^^^^
+   |
+   = note: only arguments and captures that are references can be provided again when a future is restored. The associated type `Refs` of `{async fn body of by_ref()}` has to be `Owned`
+
+error: aborting due to 7 previous errors
+
+Some errors have detailed explanations: E0271, E0277.
+For more information about an error, try `rustc --explain E0271`.

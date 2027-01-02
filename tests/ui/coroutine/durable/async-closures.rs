@@ -45,10 +45,11 @@ fn without_captures() {
     let make = || closure(1, ("a".to_owned(), "b".to_owned()));
     assert_eq!(check_round_trips(make), 1);
 
-    let mut future = make();
-    assert_eq!(names(&future), ("<start>".to_owned(), vec!["x".to_owned(), "__arg1".to_owned()]));
+    let mut future = Box::pin(make());
+    let args = vec!["x".to_owned(), "__arg1".to_owned()];
+    assert_eq!(names(&mut future), ("<start>".to_owned(), args));
     assert!(poll(&mut future).is_pending());
-    let (state, mut fields) = names(&future);
+    let (state, mut fields) = names(&mut future);
     fields.sort();
     assert_eq!(state, "yield_now");
     assert_eq!(fields, ["<awaited>", "a", "b", "x"]);
@@ -67,21 +68,21 @@ fn copied_captures() {
     check_async(closure, 6);
 
     // A snapshot does not depend on how the closure has been called.
-    let mut future = closure(1);
+    let mut future = Box::pin(closure(1));
     for polls in 0..2 {
-        let tokens = save(&future).unwrap();
-        assert_eq!(finish(restore(|| call_once(closure, 0), tokens).unwrap()), 6);
-        let mut once = call_once(closure, 1);
+        let tokens = save(&mut future).unwrap();
+        assert_eq!(finish(restore(call_once(closure, 0), tokens).unwrap()), 6);
+        let mut once = Box::pin(call_once(closure, 1));
         for _ in 0..polls {
             assert!(poll(&mut once).is_pending());
         }
-        let tokens = save(&once).unwrap();
-        assert_eq!(finish(restore(|| closure(0), tokens).unwrap()), 6);
+        let tokens = save(&mut once).unwrap();
+        assert_eq!(finish(restore(closure(0), tokens).unwrap()), 6);
         let _ = poll(&mut future);
     }
 }
 
-fn copied_generic<T: Copy + Durable + Unpin + PartialEq + std::fmt::Debug>(value: T) {
+fn copied_generic<T: Copy + Durable<Refs = Owned> + PartialEq + std::fmt::Debug>(value: T) {
     let pair = (value, 1u32);
     let closure = #[durable]
     async move |x: u32| {
@@ -104,9 +105,9 @@ fn moved_captures() {
         format!("{text}{x}{len}")
     };
     assert_eq!(check_round_trips(|| closure.clone()(1)), 2);
-    let mut future = closure(1);
+    let mut future = Box::pin(closure(1));
     assert!(poll(&mut future).is_pending());
-    let (state, mut fields) = names(&future);
+    let (state, mut fields) = names(&mut future);
     fields.sort();
     assert_eq!(state, "yield_now#1");
     assert_eq!(fields, ["<awaited>", "text", "x"]);

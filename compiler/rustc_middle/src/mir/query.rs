@@ -28,9 +28,8 @@ pub struct CoroutineSavedTy<'tcx> {
     pub source_info: SourceInfo,
     /// Whether the local should be ignored for trait bound computations.
     pub ignore_for_traits: bool,
-    /// Whether the coroutine is the one of a `#[durable(pinned)] async fn`, and there is no need to
-    /// save the local: it only holds references that are going to be restored by borrowing again, or
-    /// nothing uses it anymore.
+    /// Whether the coroutine is durable and there is no need to save the local: it only holds
+    /// references that are going to be restored by borrowing again, or nothing uses it anymore.
     pub ignore_for_durable: bool,
     /// The name for debuginfo.
     pub debuginfo_name: Option<Symbol>,
@@ -76,7 +75,7 @@ pub struct DurableLayout<'tcx> {
     /// unresumed state.
     pub variant_fields: IndexVec<VariantIdx, IndexVec<FieldIdx, DurableField>>,
 
-    /// The references in each variant, for coroutines of `#[durable(pinned)] async fn`. They have to
+    /// The references in each variant. They have to
     /// be restored in this order.
     pub variant_references: IndexVec<VariantIdx, Vec<DurableReference<'tcx>>>,
 

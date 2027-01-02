@@ -19,12 +19,12 @@ type Names<'a> = (&'a str, &'a [&'a str]);
 /// Checks all round trips, and the names of what is saved in each state.
 fn check<F>(make: impl Fn() -> F, expected: &[Names<'_>])
 where
-    F: Future<Output: PartialEq + std::fmt::Debug> + Durable + Unpin,
+    F: Future<Output: PartialEq + std::fmt::Debug> + Durable,
 {
     assert_eq!(check_round_trips(&make), expected.len() - 1);
-    let mut future = make();
+    let mut future = Box::pin(make());
     for (index, &(expected_state, expected_fields)) in expected.iter().enumerate() {
-        let (state, mut fields) = names(&future);
+        let (state, mut fields) = names(&mut future);
         fields.sort();
         assert_eq!(state, expected_state);
         assert_eq!(fields, expected_fields);
@@ -208,9 +208,9 @@ async fn in_function(x: String) -> String {
     y
 }
 
-fn generic<T: Durable + Unpin, const N: usize>(
+fn generic<T: Durable<Refs = Owned>, const N: usize>(
     x: T,
-) -> impl Future<Output = (T, usize)> + Durable + Unpin {
+) -> impl Future<Output = (T, usize)> + Durable {
     #[durable]
     async move {
         yield_now().await;

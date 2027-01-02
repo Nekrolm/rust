@@ -30,15 +30,6 @@ fn capture() {
     };
 }
 
-fn capture_by_reference() {
-    let value = String::new();
-    let _ = #[durable]
-    async { //~ ERROR the trait bound `&String: Durable` is not satisfied
-        yield_now().await;
-        value.len()
-    };
-}
-
 fn generic<T>(x: T) {
     let _ = #[durable]
     async move { //~ ERROR the trait bound `T: Durable` is not satisfied
@@ -59,15 +50,6 @@ fn closure_argument() {
     let _ = #[durable]
     async |value: NotDurable| { //~ ERROR the trait bound `NotDurable: Durable` is not satisfied
         drop(value);
-    };
-}
-
-fn closure_capture_by_reference() {
-    let value = String::new();
-    let _ = #[durable]
-    async || { //~ ERROR the trait bound `&String: Durable` is not satisfied
-        yield_now().await;
-        value.len()
     };
 }
 

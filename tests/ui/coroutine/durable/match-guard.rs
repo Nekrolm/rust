@@ -33,7 +33,29 @@ async fn guards(value: u32, other: Option<String>) -> String {
     }
 }
 
+#[durable]
+async fn is_empty(text: &String) -> bool {
+    yield_now().await;
+    text.is_empty()
+}
+
+// While the guard runs, a binding is a reference to the scrutinee.
+#[durable]
+async fn bindings(value: Option<String>, limit: u32) -> String {
+    match value {
+        Some(text) if is_empty(&text).await => "empty".to_owned(),
+        Some(text) if is_even(limit).await && text.len() == 1 => text,
+        Some(_) => "other".to_owned(),
+        None => "none".to_owned(),
+    }
+}
+
 fn main() {
+    for value in [None, Some(""), Some("a"), Some("bc")] {
+        for limit in 0..2 {
+            check_round_trips(|| bindings(value.map(str::to_owned), limit));
+        }
+    }
     for value in 0..4 {
         for other in [None, Some("a"), Some("bc")] {
             check_round_trips(|| guards(value, other.map(str::to_owned)));

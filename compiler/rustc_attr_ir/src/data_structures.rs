@@ -900,16 +900,13 @@ pub enum AttributeKind {
         comment: Symbol,
     },
 
-    /// Represents `#[durable]`, with the optional arguments `name = "..."` and `pinned`.
+    /// Represents `#[durable]`, with the optional argument `name = "..."`.
     ///
-    /// Makes the future of an `async fn`, an async block or an async closure saveable between
-    /// polls. Its coroutine is movable, unless it is `pinned`, in which case it may hold borrows
-    /// while it is suspended. Only functions can be `pinned`. The name replaces the path of the
-    /// function in saved futures.
+    /// Makes the future of an `async fn`, an async block or an async closure saveable between polls.
+    /// The name replaces the path of the function in saved futures.
     Durable {
         span: Span,
         name: Option<Symbol>,
-        pinned: bool,
     },
 
     /// Implementation detail of `#[eii]`

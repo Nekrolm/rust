@@ -1,5 +1,4 @@
-//! Finds out where the references point to that a `#[durable(pinned)] async fn` holds while it is
-//! suspended.
+//! Finds out where the references point to that a durable future holds while it is suspended.
 //!
 //! References are not saved. To restore one, the coroutine borrows the same place again, after all
 //! values are at their final address. That is only possible if the place follows from the code alone,
@@ -35,6 +34,7 @@ use rustc_mir_dataflow::Analysis;
 use rustc_mir_dataflow::impls::MaybeLiveLocals;
 use rustc_span::{DesugaringKind, Span, Spanned, Symbol, sym};
 
+use super::captures::captures;
 use crate::diagnostics::DurableUnknownReason;
 
 /// What is stored at a suspension point.
@@ -75,7 +75,7 @@ impl Unknown {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Origin<'tcx> {
     Reference(Reference<'tcx>),
-    /// The future of a `#[durable(pinned)] async fn`, with the references among its arguments.
+    /// The future of a durable function or async block, with the references among its upvars.
     Future(Vec<Option<Reference<'tcx>>>),
     /// A temporary of `Derefer`, which stands for this place.
     Alias(Target<'tcx>),
@@ -410,6 +410,16 @@ impl<'a, 'tcx> OriginAnalysis<'a, 'tcx> {
                 }
                 Some(origin)
             }
+            Rvalue::Aggregate(AggregateKind::Coroutine(def_id, _), operands)
+                if self.tcx.coroutine_is_durable(*def_id) =>
+            {
+                self.future_origin(
+                    state,
+                    self.is_tracked_place(destination),
+                    operands.iter().map(|operand| (operand, span)),
+                    self.tcx.coroutine_external_upvars(*def_id),
+                )
+            }
             _ => self
                 .is_tracked_place(destination)
                 .then(|| Origin::Unknown(Unknown::new(DurableUnknownReason::Stored, span))),
@@ -639,23 +649,38 @@ impl<'a, 'tcx> OriginAnalysis<'a, 'tcx> {
         // It is not known which function implements a method of a trait.
         if !tcx.asyncness(def_id).is_async()
             || tcx.trait_of_assoc(def_id).is_some()
-            || !find_attr!(tcx, def_id, Durable { pinned: true, .. })
+            || !find_attr!(tcx, def_id, Durable { .. })
         {
             return is_tracked.then_some(unknown);
         }
 
         let external_args = tcx.durable_external_args(def_id);
+        let args = args.iter().map(|arg| (&arg.node, arg.span));
+        self.future_origin(state, is_tracked, args, external_args)
+    }
+
+    /// The origin of a durable future that is created with these arguments or captures.
+    fn future_origin<'op>(
+        &self,
+        state: &State<'tcx>,
+        is_tracked: bool,
+        args: impl Iterator<Item = (&'op Operand<'tcx>, Span)>,
+        external_args: &[bool],
+    ) -> Option<Origin<'tcx>>
+    where
+        'tcx: 'op,
+    {
         if !is_tracked && !external_args.contains(&true) {
             return None;
         }
-        let references = args.iter().zip(external_args).map(|(arg, &is_external)| {
+        let references = args.zip(external_args).map(|((arg, span), &is_external)| {
             if !is_external {
                 return Ok(None);
             }
-            match self.operand_origin(state, &arg.node, arg.span) {
+            match self.operand_origin(state, arg, span) {
                 Some(Origin::Reference(reference)) => Ok(Some(reference)),
                 Some(Origin::Unknown(unknown)) => Err(unknown),
-                _ => Err(Unknown::new(DurableUnknownReason::Stored, arg.span)),
+                _ => Err(Unknown::new(DurableUnknownReason::Stored, span)),
             }
         });
         Some(references.collect::<Result<_, _>>().map_or_else(Origin::Unknown, Origin::Future))
@@ -794,8 +819,7 @@ impl<'a, 'tcx> OriginAnalysis<'a, 'tcx> {
             }
             DurableRoot::Base(DurableBase::Field(_)) => unreachable!(),
             DurableRoot::Argument(index) => {
-                let coroutine = self.body.source.def_id();
-                let name = tcx.closure_saved_names_of_captured_variables(coroutine)[*index];
+                let (name, _) = captures(tcx, self.body).0[*index];
                 let ty::Coroutine(_, args) =
                     self.body.local_decls[ty::CAPTURE_STRUCT_LOCAL].ty.kind()
                 else {

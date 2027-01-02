@@ -5,12 +5,6 @@
 #[durable(name = "name")]
 async fn ok() {}
 
-#[durable(pinned)]
-async fn pinned() {}
-
-#[durable(pinned, name = "pinned")]
-async fn pinned_and_name() {}
-
 #[durable = "name"]
 //~^ ERROR malformed `durable` attribute input
 async fn name_value() {}
@@ -38,13 +32,5 @@ async fn unknown() {}
 #[durable(name = "a", name = "b")]
 //~^ ERROR malformed `durable` attribute input
 async fn twice() {}
-
-#[durable(pinned, pinned)]
-//~^ ERROR malformed `durable` attribute input
-async fn pinned_twice() {}
-
-#[durable(pinned = true)]
-//~^ ERROR malformed `durable` attribute input
-async fn pinned_value() {}
 
 fn main() {}

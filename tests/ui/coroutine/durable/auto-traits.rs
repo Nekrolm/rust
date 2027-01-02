@@ -1,5 +1,5 @@
-// A `#[durable(pinned)]` future is never `Unpin`. That references are not saved does not matter for
-// other traits.
+// Like other futures of `async fn`, durable ones are never `Unpin`. That references are not saved
+// does not matter for other traits.
 //@ edition: 2024
 //@ aux-build: durable_rt.rs
 //@ revisions: old next
@@ -14,12 +14,12 @@ use std::cell::Cell;
 
 use durable_rt::*;
 
-#[durable(pinned)]
+#[durable]
 async fn plain(x: u32) -> u32 {
     x
 }
 
-#[durable(pinned)]
+#[durable]
 async fn by_ref(x: &Cell<u32>) -> u32 {
     yield_now().await;
     x.get()

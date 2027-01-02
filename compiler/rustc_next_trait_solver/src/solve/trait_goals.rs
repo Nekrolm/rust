@@ -85,17 +85,11 @@ where
         }
 
         // Coroutines never use impls of `Durable` from libraries, not even blanket ones: a library
-        // cannot know how to save a coroutine. Those which are `Durable` can use the blanket impls of
-        // the traits for pinned ones.
-        match (goal.predicate.self_ty().kind(), cx.as_trait_lang_item(goal.predicate.def_id())) {
-            (ty::Coroutine(..) | ty::CoroutineWitness(..), Some(SolverTraitLangItem::Durable)) => {
-                return Err(NoSolution.into());
-            }
-            (
-                ty::Coroutine(def_id, _),
-                Some(SolverTraitLangItem::DurableOwned | SolverTraitLangItem::DurablePinned),
-            ) if cx.coroutine_is_durable_pinned(def_id) => return Err(NoSolution.into()),
-            _ => {}
+        // cannot know how to save a coroutine.
+        if let ty::Coroutine(..) = goal.predicate.self_ty().kind()
+            && cx.is_trait_lang_item(goal.predicate.def_id(), SolverTraitLangItem::Durable)
+        {
+            return Err(NoSolution.into());
         }
 
         ecx.probe_trait_candidate(CandidateSource::Impl(impl_def_id)).enter(|ecx| {
@@ -341,36 +335,10 @@ where
             return cand;
         }
 
-        let cx = ecx.cx();
-        let source = CandidateSource::BuiltinImpl(BuiltinImplSource::Misc);
-        let Some(SolverTraitLangItem::DurableOwned | SolverTraitLangItem::DurablePinned) =
-            cx.as_trait_lang_item(goal.predicate.def_id())
-        else {
-            return ecx.probe_and_evaluate_goal_for_constituent_tys(
-                source,
-                goal,
-                structural_traits::instantiate_constituent_tys_for_durable_trait,
-            );
-        };
-
-        // A future that gets references from outside is not `DurableOwned`. Apart from that, it does
-        // not matter if the futures in it are: the coroutine knows which references they need.
-        if let ty::Coroutine(def_id, _) = goal.predicate.self_ty().kind()
-            && cx.coroutine_is_durable_pinned(def_id)
-            && cx.is_trait_lang_item(goal.predicate.def_id(), SolverTraitLangItem::DurableOwned)
-            && !cx.durable_coroutine_is_owned(def_id)
-        {
-            return Err(NoSolution.into());
-        }
-        let trait_def_id = cx.require_trait_lang_item(SolverTraitLangItem::DurablePinned);
-        let predicate = TraitClause {
-            trait_ref: ty::TraitRef::new(cx, trait_def_id, [goal.predicate.self_ty()]),
-            polarity: goal.predicate.polarity,
-        };
         ecx.probe_and_evaluate_goal_for_constituent_tys(
-            source,
-            goal.with(cx, predicate),
-            structural_traits::instantiate_constituent_tys_for_durable_pinned_trait,
+            CandidateSource::BuiltinImpl(BuiltinImplSource::Misc),
+            goal,
+            structural_traits::instantiate_constituent_tys_for_durable_trait,
         )
     }
 
@@ -1543,14 +1511,11 @@ where
 
             // Coroutines have one special built-in candidate, `Unpin`, which
             // takes precedence over the structural auto trait candidate being
-            // assembled. Durable coroutines are an exception: `.await` pins the awaited future
-            // inside of the coroutine, so they are only `Unpin` if everything they store is.
+            // assembled.
             ty::Coroutine(def_id, _)
                 if self
                     .cx()
-                    .is_trait_lang_item(goal.predicate.def_id(), SolverTraitLangItem::Unpin)
-                    && (!self.cx().coroutine_is_durable(def_id)
-                        || self.cx().coroutine_is_durable_pinned(def_id)) =>
+                    .is_trait_lang_item(goal.predicate.def_id(), SolverTraitLangItem::Unpin) =>
             {
                 match self.cx().coroutine_movability(def_id) {
                     Movability::Static => Some(Err(NoSolution.into())),
@@ -1863,7 +1828,7 @@ where
             .map_err(Into::into)
     }
 
-    fn try_stall_coroutine(
+    pub(super) fn try_stall_coroutine(
         &mut self,
         self_ty: I::Ty,
     ) -> Option<Result<Candidate<I>, NoSolutionOrRerunNonErased>> {

@@ -32,7 +32,7 @@ pub(crate) struct DurablePartialMove {
 }
 
 #[derive(Diagnostic)]
-#[diag("`{$ty}` cannot be restored in a `#[durable(pinned)]` future")]
+#[diag("`{$ty}` cannot be restored in a `#[durable]` future")]
 #[note(
     "references are not saved, but borrowed again. This needs to be a place in a variable of the future, in something that one of its arguments refers to, or a constant"
 )]
@@ -64,7 +64,7 @@ pub(crate) enum DurableUnknownReason {
 }
 
 #[derive(Diagnostic)]
-#[diag("`{$ty}` cannot be saved in a `#[durable(pinned)]` future")]
+#[diag("`{$ty}` cannot be saved in a `#[durable]` future")]
 #[note("it may need references from outside, which are only known if it is used right here")]
 pub(crate) struct DurableNotOwned<'tcx> {
     #[primary_span]
@@ -76,7 +76,18 @@ pub(crate) struct DurableNotOwned<'tcx> {
 }
 
 #[derive(Diagnostic)]
-#[diag("`#[durable(pinned)]` future cannot hold a reference to a value that is partially moved")]
+#[diag("`{$ty}` may depend on references from outside, so a `#[durable]` future cannot store it")]
+#[note(
+    "only arguments and captures that are references can be provided again when a future is restored. The associated type `Refs` of `{$ty}` has to be `Owned`"
+)]
+pub(crate) struct DurableUpvarNotOwned<'tcx> {
+    #[primary_span]
+    pub span: Span,
+    pub ty: Ty<'tcx>,
+}
+
+#[derive(Diagnostic)]
+#[diag("`#[durable]` future cannot hold a reference to a value that is partially moved")]
 pub(crate) struct DurableReferenceToMoved {
     #[primary_span]
     #[label("parts of this value may be moved when the future is suspended")]

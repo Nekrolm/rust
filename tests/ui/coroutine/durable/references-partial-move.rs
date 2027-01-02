@@ -8,7 +8,7 @@ extern crate durable_rt;
 
 use durable_rt::*;
 
-#[durable(pinned)]
+#[durable]
 async fn partial(pair: (u32, String)) -> u32 {
     //~^ ERROR cannot hold a reference to a value that is partially moved
     let r = &pair.0;

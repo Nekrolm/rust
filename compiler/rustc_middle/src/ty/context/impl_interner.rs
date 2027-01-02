@@ -398,8 +398,8 @@ impl<'tcx> Interner for TyCtxt<'tcx> {
         self.coroutine_durable_types(def_id)
     }
 
-    fn durable_coroutine_is_owned(self, def_id: DefId) -> bool {
-        !self.durable_external_args(self.parent(def_id)).contains(&true)
+    fn durable_coroutine_refs_ty(self, def_id: DefId) -> Ty<'tcx> {
+        self.durable_coroutine_refs_ty(def_id)
     }
 
     fn coroutine_for_closure(self, def_id: DefId) -> DefId {
@@ -893,8 +893,6 @@ bidirectional_lang_item_map! {
     DiscriminantKind,
     Drop,
     Durable,
-    DurableOwned,
-    DurablePinned,
     Eq,
     Field,
     Fn,

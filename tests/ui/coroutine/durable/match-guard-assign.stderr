@@ -1,0 +1,12 @@
+error[E0510]: cannot assign `value` in match guard
+  --> $DIR/match-guard-assign.rs:16:17
+   |
+LL |     match value {
+   |           ----- value is immutable in match guard
+...
+LL |                 value = None;
+   |                 ^^^^^^^^^^^^ cannot assign
+
+error: aborting due to 1 previous error
+
+For more information about this error, try `rustc --explain E0510`.

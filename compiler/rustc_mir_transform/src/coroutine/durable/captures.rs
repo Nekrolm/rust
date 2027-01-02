@@ -10,6 +10,7 @@
 //! has to happen after borrowck, which has its own rules and diagnostics for upvars.
 
 use rustc_abi::FieldIdx;
+use rustc_data_structures::fx::FxHashMap;
 use rustc_hir as hir;
 use rustc_index::IndexVec;
 use rustc_middle::mir::visit::{MutVisitor, PlaceContext};
@@ -87,7 +88,8 @@ pub(super) fn move_captures_to_locals<'tcx>(
         ));
     }
 
-    ReplaceCaptures { tcx, locals: &locals }.visit_body(body);
+    let deref_temps = remove_deref_temps(body, &locals);
+    ReplaceCaptures { tcx, locals: &locals, deref_temps }.visit_body(body);
     let captures: Vec<_> =
         locals.iter_enumerated().filter_map(|(field, &local)| Some((local?, field))).collect();
     drop_captures(tcx, body, &captures);
@@ -96,9 +98,33 @@ pub(super) fn move_captures_to_locals<'tcx>(
     captures
 }
 
+/// If a captured variable is a pointer, then `Derefer` has introduced temporaries that hold copies of
+/// it. Other locals can be dereferenced directly, and everything relies on that there are no such copies
+/// of them. So this removes the temporaries of `captures`, and returns what to use instead.
+fn remove_deref_temps<'tcx>(
+    body: &mut Body<'tcx>,
+    captures: &IndexVec<FieldIdx, Option<Local>>,
+) -> FxHashMap<Local, Local> {
+    let mut deref_temps = FxHashMap::default();
+    for data in body.basic_blocks.as_mut_preserves_cfg() {
+        for statement in &mut data.statements {
+            if let StatementKind::Assign((temp, Rvalue::CopyForDeref(source))) = &statement.kind
+                && source.local == ty::CAPTURE_STRUCT_LOCAL
+                && let [ProjectionElem::Field(field, _)] = source.projection[..]
+                && let Some(capture) = captures[field]
+            {
+                deref_temps.insert(temp.as_local().unwrap(), capture);
+                statement.make_nop();
+            }
+        }
+    }
+    deref_temps
+}
+
 struct ReplaceCaptures<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
     locals: &'a IndexVec<FieldIdx, Option<Local>>,
+    deref_temps: FxHashMap<Local, Local>,
 }
 
 impl<'tcx> MutVisitor<'tcx> for ReplaceCaptures<'_, 'tcx> {
@@ -112,6 +138,8 @@ impl<'tcx> MutVisitor<'tcx> for ReplaceCaptures<'_, 'tcx> {
             && let Some(local) = self.locals[*field]
         {
             *place = Place { local, projection: self.tcx.mk_place_elems(projection) };
+        } else if let Some(&capture) = self.deref_temps.get(&place.local) {
+            place.local = capture;
         }
         self.super_place(place, context, location);
     }

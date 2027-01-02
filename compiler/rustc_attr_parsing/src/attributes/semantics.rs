@@ -57,11 +57,10 @@ impl SingleAttributeParser for DurableParser {
         Allow(Target::Closure),
     ]);
     const STABILITY: AttributeStability = unstable!(durable_coroutines);
-    const TEMPLATE: AttributeTemplate = template!(Word, List: &[r#"name = "...""#, "pinned"]);
+    const TEMPLATE: AttributeTemplate = template!(Word, List: &[r#"name = "...""#]);
 
     fn convert(cx: &mut AcceptContext<'_, '_>, args: &ArgParser) -> Option<AttributeKind> {
         let mut name = None;
-        let mut pinned = false;
         match args {
             ArgParser::NoArgs => {}
             ArgParser::List(list) => {
@@ -71,27 +70,16 @@ impl SingleAttributeParser for DurableParser {
                 }
                 for arg in list.mixed() {
                     let Some(meta) = arg.meta_item() else {
-                        cx.adcx().expected_specific_argument(arg.span(), &[sym::name, sym::pinned]);
+                        cx.adcx().expected_specific_argument(arg.span(), &[sym::name]);
                         return None;
                     };
-                    let key = meta.path().word()?;
-                    let is_duplicate = match key.name {
-                        sym::name => name.is_some(),
-                        sym::pinned => pinned,
-                        _ => {
-                            cx.adcx()
-                                .expected_specific_argument(meta.span(), &[sym::name, sym::pinned]);
-                            return None;
-                        }
-                    };
-                    if is_duplicate {
-                        cx.adcx().duplicate_key(meta.span(), key.name);
+                    if !meta.path().word_is(sym::name) {
+                        cx.adcx().expected_specific_argument(meta.span(), &[sym::name]);
                         return None;
                     }
-                    if key.name == sym::pinned {
-                        cx.expect_no_args(meta.args())?;
-                        pinned = true;
-                        continue;
+                    if name.is_some() {
+                        cx.adcx().duplicate_key(meta.span(), sym::name);
+                        return None;
                     }
                     let (_, value) = cx.expect_name_value(arg, arg.span(), Some(sym::name))?;
                     let value_name = cx.expect_string_literal(value)?;
@@ -108,6 +96,6 @@ impl SingleAttributeParser for DurableParser {
                 return None;
             }
         }
-        Some(AttributeKind::Durable { span: cx.attr_span, name, pinned })
+        Some(AttributeKind::Durable { span: cx.attr_span, name })
     }
 }

@@ -1,7 +1,7 @@
 //@ edition: 2024
 //@ no-prefer-dynamic
 
-//! A minimal library side of `#[durable] async fn`: the lang items that the compiler needs, and
+//! A minimal library side of `#[durable]`: the lang items that the compiler needs, and
 //! a few types to test it with. The state is a list of tokens, so that tests can look at it.
 
 #![crate_type = "rlib"]
@@ -9,6 +9,7 @@
 
 use std::future::Future;
 use std::mem::MaybeUninit;
+use std::ops::DerefMut;
 use std::pin::{Pin, pin};
 use std::task::{Context, Poll, Waker};
 
@@ -52,48 +53,31 @@ pub trait Source {
     fn leave(&mut self) -> Result<(), Error>;
 }
 
+/// The future of a `#[durable]` item, or anything else that can be stored in one.
 #[lang = "durable"]
 pub unsafe trait Durable: Sized {
+    /// `Owned` or `External`.
+    #[lang = "durable_refs"]
+    type Refs;
+
     #[lang = "durable_save"]
-    fn save(&self, out: &mut dyn Sink) -> Result<(), Error>;
+    unsafe fn save(this: *const Self, out: &mut dyn Sink) -> Result<(), Error>;
 
     #[lang = "durable_restore"]
     unsafe fn restore(slot: *mut Self, src: &mut dyn Source) -> Result<(), Error>;
-}
-
-/// The future of a `#[durable(pinned)] async fn`, or anything else that can be stored in one.
-#[lang = "durable_pinned"]
-pub unsafe trait DurablePinned: Sized {
-    #[lang = "durable_pinned_save"]
-    unsafe fn save_pinned(this: *const Self, out: &mut dyn Sink) -> Result<(), Error>;
-
-    #[lang = "durable_pinned_restore"]
-    unsafe fn restore_pinned(slot: *mut Self, src: &mut dyn Source) -> Result<(), Error>;
 
     /// Borrows everything again that references in this value point to.
-    #[lang = "durable_pinned_attach"]
+    #[lang = "durable_attach"]
     unsafe fn attach(this: *mut Self) -> Result<(), Error>;
 }
 
-/// A `DurablePinned` type that does not need references from outside.
-#[lang = "durable_owned"]
-pub unsafe trait DurableOwned: DurablePinned {}
+/// There are no references apart from those to other parts of the same value.
+#[lang = "durable_refs_owned"]
+pub struct Owned;
 
-unsafe impl<T: Durable> DurablePinned for T {
-    unsafe fn save_pinned(this: *const Self, out: &mut dyn Sink) -> Result<(), Error> {
-        unsafe { (*this).save(out) }
-    }
-
-    unsafe fn restore_pinned(slot: *mut Self, src: &mut dyn Source) -> Result<(), Error> {
-        unsafe { T::restore(slot, src) }
-    }
-
-    unsafe fn attach(_: *mut Self) -> Result<(), Error> {
-        Ok(())
-    }
-}
-
-unsafe impl<T: Durable> DurableOwned for T {}
+/// There are references from outside.
+#[lang = "durable_refs_external"]
+pub struct External;
 
 #[lang = "durable_save_reference"]
 fn save_reference(
@@ -201,8 +185,10 @@ fn unknown_state(src: &mut dyn Source) -> Error {
 macro_rules! impl_int {
     ($($ty:ty)*) => {$(
         unsafe impl Durable for $ty {
-            fn save(&self, out: &mut dyn Sink) -> Result<(), Error> {
-                out.put(Token::Int(*self as u64))
+            type Refs = Owned;
+
+            unsafe fn save(this: *const Self, out: &mut dyn Sink) -> Result<(), Error> {
+                out.put(Token::Int(unsafe { *this } as u64))
             }
 
             unsafe fn restore(slot: *mut Self, src: &mut dyn Source) -> Result<(), Error> {
@@ -211,14 +197,20 @@ macro_rules! impl_int {
                     token => Err(Error::UnexpectedToken(token)),
                 }
             }
+
+            unsafe fn attach(_: *mut Self) -> Result<(), Error> {
+                Ok(())
+            }
         }
     )*};
 }
 impl_int!(u8 u32 u64 usize i32);
 
 unsafe impl Durable for bool {
-    fn save(&self, out: &mut dyn Sink) -> Result<(), Error> {
-        out.put(Token::Int(*self as u64))
+    type Refs = Owned;
+
+    unsafe fn save(this: *const Self, out: &mut dyn Sink) -> Result<(), Error> {
+        out.put(Token::Int(unsafe { *this } as u64))
     }
 
     unsafe fn restore(slot: *mut Self, src: &mut dyn Source) -> Result<(), Error> {
@@ -227,11 +219,17 @@ unsafe impl Durable for bool {
             token => Err(Error::UnexpectedToken(token)),
         }
     }
+
+    unsafe fn attach(_: *mut Self) -> Result<(), Error> {
+        Ok(())
+    }
 }
 
 unsafe impl Durable for String {
-    fn save(&self, out: &mut dyn Sink) -> Result<(), Error> {
-        out.put(Token::Str(self.clone()))
+    type Refs = Owned;
+
+    unsafe fn save(this: *const Self, out: &mut dyn Sink) -> Result<(), Error> {
+        out.put(Token::Str(unsafe { (*this).clone() }))
     }
 
     unsafe fn restore(slot: *mut Self, src: &mut dyn Source) -> Result<(), Error> {
@@ -240,36 +238,57 @@ unsafe impl Durable for String {
             token => Err(Error::UnexpectedToken(token)),
         }
     }
+
+    unsafe fn attach(_: *mut Self) -> Result<(), Error> {
+        Ok(())
+    }
 }
 
 // The compiler has no implementations for these, unlike for `Clone`.
-unsafe impl<A: Durable, B: Durable> Durable for (A, B) {
-    fn save(&self, out: &mut dyn Sink) -> Result<(), Error> {
-        self.0.save(out)?;
-        self.1.save(out)
+unsafe impl<A: Durable<Refs = Owned>, B: Durable<Refs = Owned>> Durable for (A, B) {
+    type Refs = Owned;
+
+    unsafe fn save(this: *const Self, out: &mut dyn Sink) -> Result<(), Error> {
+        unsafe {
+            A::save(&raw const (*this).0, out)?;
+            B::save(&raw const (*this).1, out)
+        }
     }
 
     unsafe fn restore(slot: *mut Self, src: &mut dyn Source) -> Result<(), Error> {
         unsafe { slot.write((restore_value(src)?, restore_value(src)?)) };
         Ok(())
     }
+
+    unsafe fn attach(this: *mut Self) -> Result<(), Error> {
+        unsafe { A::attach(&raw mut (*this).0).and_then(|()| B::attach(&raw mut (*this).1)) }
+    }
 }
 
-unsafe impl<T: Durable, const N: usize> Durable for [T; N] {
-    fn save(&self, out: &mut dyn Sink) -> Result<(), Error> {
-        self.iter().try_for_each(|value| value.save(out))
+unsafe impl<T: Durable<Refs = Owned>, const N: usize> Durable for [T; N] {
+    type Refs = Owned;
+
+    unsafe fn save(this: *const Self, out: &mut dyn Sink) -> Result<(), Error> {
+        unsafe { &*this }.iter().try_for_each(|value| save_value(value, out))
     }
 
     unsafe fn restore(slot: *mut Self, src: &mut dyn Source) -> Result<(), Error> {
         unsafe { slot.write(std::array::try_from_fn(|_| restore_value(src))?) };
         Ok(())
     }
+
+    unsafe fn attach(this: *mut Self) -> Result<(), Error> {
+        unsafe { &mut *this }.iter_mut().try_for_each(|value| unsafe { T::attach(value) })
+    }
 }
 
-unsafe impl<T: Durable> Durable for Vec<T> {
-    fn save(&self, out: &mut dyn Sink) -> Result<(), Error> {
-        self.len().save(out)?;
-        self.iter().try_for_each(|value| value.save(out))
+unsafe impl<T: Durable<Refs = Owned>> Durable for Vec<T> {
+    type Refs = Owned;
+
+    unsafe fn save(this: *const Self, out: &mut dyn Sink) -> Result<(), Error> {
+        let this = unsafe { &*this };
+        save_value(&this.len(), out)?;
+        this.iter().try_for_each(|value| save_value(value, out))
     }
 
     unsafe fn restore(slot: *mut Self, src: &mut dyn Source) -> Result<(), Error> {
@@ -280,12 +299,19 @@ unsafe impl<T: Durable> Durable for Vec<T> {
         }
         Ok(())
     }
+
+    unsafe fn attach(this: *mut Self) -> Result<(), Error> {
+        unsafe { &mut *this }.iter_mut().try_for_each(|value| unsafe { T::attach(value) })
+    }
 }
 
-unsafe impl<T: Durable> Durable for Option<T> {
-    fn save(&self, out: &mut dyn Sink) -> Result<(), Error> {
-        self.is_some().save(out)?;
-        self.as_ref().map_or(Ok(()), |value| value.save(out))
+unsafe impl<T: Durable<Refs = Owned>> Durable for Option<T> {
+    type Refs = Owned;
+
+    unsafe fn save(this: *const Self, out: &mut dyn Sink) -> Result<(), Error> {
+        let this = unsafe { &*this };
+        save_value(&this.is_some(), out)?;
+        this.as_ref().map_or(Ok(()), |value| save_value(value, out))
     }
 
     unsafe fn restore(slot: *mut Self, src: &mut dyn Source) -> Result<(), Error> {
@@ -295,14 +321,21 @@ unsafe impl<T: Durable> Durable for Option<T> {
         }
         Ok(())
     }
+
+    unsafe fn attach(this: *mut Self) -> Result<(), Error> {
+        unsafe { &mut *this }.iter_mut().try_for_each(|value| unsafe { T::attach(value) })
+    }
 }
 
-unsafe impl<T: Durable, E: Durable> Durable for Result<T, E> {
-    fn save(&self, out: &mut dyn Sink) -> Result<(), Error> {
-        self.is_ok().save(out)?;
-        match self {
-            Ok(value) => value.save(out),
-            Err(error) => error.save(out),
+unsafe impl<T: Durable<Refs = Owned>, E: Durable<Refs = Owned>> Durable for Result<T, E> {
+    type Refs = Owned;
+
+    unsafe fn save(this: *const Self, out: &mut dyn Sink) -> Result<(), Error> {
+        let this = unsafe { &*this };
+        save_value(&this.is_ok(), out)?;
+        match this {
+            Ok(value) => save_value(value, out),
+            Err(error) => save_value(error, out),
         }
     }
 
@@ -313,6 +346,17 @@ unsafe impl<T: Durable, E: Durable> Durable for Result<T, E> {
         }
         Ok(())
     }
+
+    unsafe fn attach(this: *mut Self) -> Result<(), Error> {
+        match unsafe { &mut *this } {
+            Ok(value) => unsafe { T::attach(value) },
+            Err(error) => unsafe { E::attach(error) },
+        }
+    }
+}
+
+fn save_value<T: Durable>(value: &T, out: &mut dyn Sink) -> Result<(), Error> {
+    unsafe { T::save(value, out) }
 }
 
 pub unsafe fn restore_value<T: Durable>(src: &mut dyn Source) -> Result<T, Error> {
@@ -343,12 +387,18 @@ impl Future for Yield {
 }
 
 unsafe impl Durable for Yield {
-    fn save(&self, out: &mut dyn Sink) -> Result<(), Error> {
-        self.0.save(out)
+    type Refs = Owned;
+
+    unsafe fn save(this: *const Self, out: &mut dyn Sink) -> Result<(), Error> {
+        unsafe { Durable::save(&raw const (*this).0, out) }
     }
 
     unsafe fn restore(slot: *mut Self, src: &mut dyn Source) -> Result<(), Error> {
         unsafe { Durable::restore(&raw mut (*slot).0, src) }
+    }
+
+    unsafe fn attach(_: *mut Self) -> Result<(), Error> {
+        Ok(())
     }
 }
 
@@ -424,14 +474,26 @@ impl Source for Cursor {
     }
 }
 
-pub fn save<F: Durable>(future: &F) -> Result<Vec<Token>, Error> {
+/// Saves a pinned future. It can be polled further.
+pub fn save<P>(future: &mut Pin<P>) -> Result<Vec<Token>, Error>
+where
+    P: DerefMut<Target: Durable>,
+{
     let mut tokens = Tokens::default();
-    future.save(&mut tokens)?;
+    unsafe {
+        let future: *mut P::Target = future.as_mut().get_unchecked_mut();
+        let result = Durable::save(future, &mut tokens);
+        Durable::attach(future).unwrap();
+        result?;
+    }
     Ok(tokens.0)
 }
 
 /// Like `save`, but without the hashes of the source.
-pub fn save_tokens<F: Durable>(future: &F) -> Vec<Token> {
+pub fn save_tokens<P>(future: &mut Pin<P>) -> Vec<Token>
+where
+    P: DerefMut<Target: Durable>,
+{
     without_hashes(save(future).unwrap())
 }
 
@@ -444,36 +506,16 @@ fn without_hashes(mut tokens: Vec<Token>) -> Vec<Token> {
     tokens
 }
 
-/// Saves a pinned future. It can be polled further.
-pub fn save_pinned<F: DurablePinned>(future: Pin<&mut F>) -> Result<Vec<Token>, Error> {
-    let mut tokens = Tokens::default();
-    unsafe {
-        let future: *mut F = future.get_unchecked_mut();
-        let result = F::save_pinned(future, &mut tokens);
-        F::attach(future).unwrap();
-        result?;
-    }
-    Ok(tokens.0)
-}
-
-/// Like `save_pinned`, but without the hashes of the source.
-pub fn save_pinned_tokens<F: DurablePinned>(future: Pin<&mut F>) -> Vec<Token> {
-    without_hashes(save_pinned(future).unwrap())
-}
-
 /// Turns `future`, which has not been started, into the one that has been saved. It keeps the
 /// references among its arguments.
-pub fn restore_pinned<F: DurablePinned>(
-    future: F,
-    tokens: Vec<Token>,
-) -> Result<Pin<Box<F>>, Error> {
+pub fn restore<F: Durable>(future: F, tokens: Vec<Token>) -> Result<Pin<Box<F>>, Error> {
     let len = tokens.len();
     let mut source = Cursor { tokens, position: 0, futures: Vec::new() };
     let mut slot = Box::new(MaybeUninit::new(future));
     unsafe {
         let ptr = slot.as_mut_ptr();
         ptr.drop_in_place();
-        F::restore_pinned(ptr, &mut source)?;
+        F::restore(ptr, &mut source)?;
         assert_eq!(source.position, len);
         if let Err(error) = F::attach(ptr) {
             ptr.drop_in_place();
@@ -500,7 +542,10 @@ pub fn str(s: &str) -> Token {
 }
 
 /// The names of the state and of all fields, without those of inner futures.
-pub fn names<F: Durable>(future: &F) -> (String, Vec<String>) {
+pub fn names<P>(future: &mut Pin<P>) -> (String, Vec<String>)
+where
+    P: DerefMut<Target: Durable>,
+{
     let mut tokens = save(future).unwrap().into_iter();
     let Some(Token::Header { state, .. }) = tokens.next() else { panic!("not a future") };
     let mut depth = 0;
@@ -516,23 +561,16 @@ pub fn names<F: Durable>(future: &F) -> (String, Vec<String>) {
     (state, names)
 }
 
-/// Restores a future of the type that `_like` returns.
-pub fn restore<F: Durable>(_like: impl FnOnce() -> F, tokens: Vec<Token>) -> Result<F, Error> {
-    let mut slot = Box::<F>::new_uninit();
-    let len = tokens.len();
-    let mut source = Cursor { tokens, position: 0, futures: Vec::new() };
-    unsafe {
-        F::restore(slot.as_mut_ptr(), &mut source)?;
-        assert_eq!(source.position, len);
-        Ok(*slot.assume_init())
-    }
+pub fn poll<P>(future: &mut Pin<P>) -> Poll<<P::Target as Future>::Output>
+where
+    P: DerefMut<Target: Future>,
+{
+    future.as_mut().poll(&mut Context::from_waker(Waker::noop()))
 }
 
-pub fn poll<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
-    pin!(future).poll(&mut Context::from_waker(Waker::noop()))
-}
-
-pub fn finish<F: Future + Unpin>(mut future: F) -> F::Output {
+/// This accepts pinned futures as well.
+pub fn finish<F: Future>(future: F) -> F::Output {
+    let mut future = pin!(future);
     loop {
         if let Poll::Ready(output) = poll(&mut future) {
             return output;
@@ -540,64 +578,28 @@ pub fn finish<F: Future + Unpin>(mut future: F) -> F::Output {
     }
 }
 
-/// Runs the future that `make` returns to completion, for each suspension point once without and
-/// once with being saved, destroyed and restored there. Returns the number of suspension points.
-pub fn check_round_trips<F>(make: impl Fn() -> F) -> usize
+/// Runs the future that `make` returns to completion. For each suspension point this is done twice:
+/// after it has been saved there, and after it has been saved, destroyed and restored. Returns the
+/// number of suspension points. `make` has to return a new future with the same references.
+pub fn check_round_trips<F>(mut make: impl FnMut() -> F) -> usize
 where
-    F: Future<Output: PartialEq + std::fmt::Debug> + Durable + Unpin,
+    F: Future<Output: PartialEq + std::fmt::Debug> + Durable,
 {
     let expected = finish(make());
     for polls in 0.. {
-        let mut future = make();
+        let mut future = Box::pin(make());
         for _ in 0..polls {
             if let Poll::Ready(output) = poll(&mut future) {
                 assert_eq!(output, expected);
                 return polls - 1;
             }
         }
-        let tokens = save(&future).unwrap();
-        drop(future);
-        let future = restore(&make, tokens.clone()).unwrap();
-        assert_eq!(save(&future).unwrap(), tokens);
+        let tokens = save(&mut future).unwrap();
         assert_eq!(finish(future), expected);
-    }
-    unreachable!()
-}
 
-pub fn poll_pinned<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
-    future.poll(&mut Context::from_waker(Waker::noop()))
-}
-
-pub fn finish_pinned<F: Future>(mut future: Pin<&mut F>) -> F::Output {
-    loop {
-        if let Poll::Ready(output) = poll_pinned(future.as_mut()) {
-            return output;
-        }
-    }
-}
-
-/// Like `check_round_trips` for pinned futures. This also continues the original future after it
-/// has been saved. `make` has to return a new future with the same references.
-pub fn check_pinned_round_trips<F>(mut make: impl FnMut() -> F) -> usize
-where
-    F: Future<Output: PartialEq + std::fmt::Debug> + DurablePinned,
-{
-    let expected = finish_pinned(pin!(make()));
-    for polls in 0.. {
-        let mut future = Box::pin(make());
-        for _ in 0..polls {
-            if let Poll::Ready(output) = poll_pinned(future.as_mut()) {
-                assert_eq!(output, expected);
-                return polls - 1;
-            }
-        }
-        let tokens = save_pinned(future.as_mut()).unwrap();
-        assert_eq!(finish_pinned(future.as_mut()), expected);
-        drop(future);
-
-        let mut future = restore_pinned(make(), tokens.clone()).unwrap();
-        assert_eq!(save_pinned(future.as_mut()).unwrap(), tokens);
-        assert_eq!(finish_pinned(future.as_mut()), expected);
+        let mut future = restore(make(), tokens.clone()).unwrap();
+        assert_eq!(save(&mut future).unwrap(), tokens);
+        assert_eq!(finish(future), expected);
     }
     unreachable!()
 }

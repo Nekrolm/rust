@@ -12,7 +12,7 @@ extern crate durable_rt;
 
 use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::task::{Context, Waker};
 
 use durable_rt::*;
@@ -35,8 +35,14 @@ impl Drop for Tracked {
 }
 
 unsafe impl Durable for Tracked {
-    fn save(&self, out: &mut dyn Sink) -> Result<(), Error> {
-        self.0.save(out)
+    type Refs = Owned;
+
+    unsafe fn save(this: *const Self, out: &mut dyn Sink) -> Result<(), Error> {
+        unsafe { Durable::save(&raw const (*this).0, out) }
+    }
+
+    unsafe fn attach(_: *mut Self) -> Result<(), Error> {
+        Ok(())
     }
 
     unsafe fn restore(slot: *mut Self, src: &mut dyn Source) -> Result<(), Error> {
@@ -94,7 +100,8 @@ fn main() {
                 async move || body!(a, b, c, consume, panic))()
             };
             /// Polls a future without panics, and forgets what it has dropped so far.
-            fn advance<F: Future + Unpin>(mut future: F, polls: u32) -> F {
+            fn advance<F: Future>(future: F, polls: u32) -> Pin<Box<F>> {
+                let mut future = Box::pin(future);
                 for _ in 0..polls {
                     assert!(poll(&mut future).is_pending());
                 }
@@ -116,10 +123,12 @@ fn main() {
                     assert_eq!(run(closure(), polls, panic_in_drop), expected);
                     for done in 0..=polls.min(2) {
                         let rest = polls - done;
-                        let suspended = advance(block(), done);
-                        let tokens = save(&suspended).unwrap();
+                        let mut suspended = advance(block(), done);
+                        let tokens = save(&mut suspended).unwrap();
                         let expected = run(suspended, rest, panic_in_drop);
-                        let restored = restore(block, tokens).unwrap();
+                        let restored = restore(block(), tokens).unwrap();
+                        // What the future that it replaces has captured.
+                        DROPPED.take();
                         assert_eq!(run(restored, rest, panic_in_drop), expected);
                     }
                 }

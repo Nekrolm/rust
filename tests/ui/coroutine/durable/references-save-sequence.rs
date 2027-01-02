@@ -1,4 +1,4 @@
-// What is saved for a `#[durable(pinned)]` future: all values that are needed, and the names of the
+// What is saved for a `#[durable]` future: all values that are needed, and the names of the
 // references. Names of temporaries are not stable, so these get a placeholder.
 //@ edition: 2024
 //@ aux-build: durable_rt.rs
@@ -10,13 +10,13 @@ extern crate durable_rt;
 
 use durable_rt::*;
 
-#[durable(pinned, name = "child")]
+#[durable(name = "child")]
 async fn child(text: &String, n: u32) -> usize {
     yield_now().await;
     text.len() + n as usize
 }
 
-#[durable(pinned, name = "parent")]
+#[durable(name = "parent")]
 async fn parent(outside: &u32, pair: (String, u32)) -> usize {
     let unused = "unused".to_owned();
     let mut sum = (&unused).len();
@@ -31,7 +31,7 @@ fn main() {
     let outside = 5;
     let mut future = Box::pin(parent(&outside, ("abc".to_owned(), 1)));
     assert_eq!(
-        save_pinned_tokens(future.as_mut()),
+        save_tokens(&mut future),
         [
             header("parent", "<start>"),
             field("pair"),
@@ -42,9 +42,9 @@ fn main() {
     );
 
     // `unused` still has to be dropped later. `first` is not needed anymore.
-    assert!(poll_pinned(future.as_mut()).is_pending());
+    assert!(poll(&mut future).is_pending());
     assert_eq!(
-        save_pinned_tokens(future.as_mut()),
+        save_tokens(&mut future),
         [
             header("parent", "child#1"),
             field("pair"),
@@ -68,8 +68,8 @@ fn main() {
     );
 
     // `values` is the name of a reference to a temporary.
-    assert!(poll_pinned(future.as_mut()).is_pending());
-    let tokens = save_pinned_tokens(future.as_mut());
+    assert!(poll(&mut future).is_pending());
+    let tokens = save_tokens(&mut future);
     let child = [
         header("child", "yield_now"),
         field("n"),
@@ -83,6 +83,6 @@ fn main() {
     ];
     assert!(tokens.ends_with(&child), "{tokens:#?}");
 
-    assert!(poll_pinned(future.as_mut()).is_ready());
-    assert_eq!(save_pinned_tokens(future.as_mut()), [header("parent", "<done>"), Token::End]);
+    assert!(poll(&mut future).is_ready());
+    assert_eq!(save_tokens(&mut future), [header("parent", "<done>"), Token::End]);
 }

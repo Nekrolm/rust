@@ -15,7 +15,7 @@ extern crate durable_rt;
 
 use durable_rt::*;
 
-#[durable(pinned)]
+#[durable]
 async fn active() -> String {
     let mut text = "a".to_owned();
     let r = &mut text;
@@ -28,7 +28,7 @@ async fn active() -> String {
 }
 
 // `q` is derived from `r`, which is used again later.
-#[durable(pinned)]
+#[durable]
 async fn nested() -> (u32, u32) {
     let mut pair = (1, 2);
     let r = &mut pair;
@@ -46,7 +46,7 @@ async fn nested() -> (u32, u32) {
     pair
 }
 
-#[durable(pinned)]
+#[durable]
 async fn push(text: &mut String, c: u32) {
     text.push('<');
     yield_now().await;
@@ -55,7 +55,7 @@ async fn push(text: &mut String, c: u32) {
     text.push('>');
 }
 
-#[durable(pinned)]
+#[durable]
 async fn push_twice(text: &mut String) -> usize {
     push(text, 1).await;
     let inner = &mut *text;
@@ -65,7 +65,7 @@ async fn push_twice(text: &mut String) -> usize {
     text.len()
 }
 
-#[durable(pinned)]
+#[durable]
 async fn child() -> (String, usize) {
     let mut text = "a".to_owned();
     push(&mut text, 0).await;
@@ -82,7 +82,7 @@ struct Counter {
 }
 
 impl Counter {
-    #[durable(pinned)]
+    #[durable]
     async fn step(&mut self, by: u32) -> u32 {
         let value = &mut self.value;
         *value += by;
@@ -93,7 +93,7 @@ impl Counter {
         self.value
     }
 
-    #[durable(pinned)]
+    #[durable]
     async fn run(&mut self, count: u32) -> u32 {
         let mut i = 0;
         while i < count {
@@ -105,7 +105,7 @@ impl Counter {
 }
 
 // Disjoint parts of the same variable.
-#[durable(pinned)]
+#[durable]
 async fn disjoint() -> (String, String) {
     let mut pair = ("a".to_owned(), "b".to_owned());
     let a = &mut pair.0;
@@ -118,27 +118,27 @@ async fn disjoint() -> (String, String) {
 }
 
 fn main() {
-    assert_eq!(check_pinned_round_trips(active), 2);
-    assert_eq!(check_pinned_round_trips(nested), 3);
-    assert_eq!(check_pinned_round_trips(child), 2 + 2 + 5);
-    assert_eq!(check_pinned_round_trips(disjoint), 3);
+    assert_eq!(check_round_trips(active), 2);
+    assert_eq!(check_round_trips(nested), 3);
+    assert_eq!(check_round_trips(child), 2 + 2 + 5);
+    assert_eq!(check_round_trips(disjoint), 3);
 
     // What is outside of the future changes, so this has to be restored by the caller.
     let new = || Counter { value: 0, log: Vec::new() };
     let mut expected = new();
-    let result = finish_pinned(Box::pin(expected.run(2)).as_mut());
+    let result = finish(Box::pin(expected.run(2)).as_mut());
     for polls in 0..=6 {
         let mut counter = new();
         let mut future = Box::pin(counter.run(2));
         for _ in 0..polls {
-            assert!(poll_pinned(future.as_mut()).is_pending());
+            assert!(poll(&mut future).is_pending());
             // It can be continued after it has been saved.
-            save_pinned(future.as_mut()).unwrap();
+            save(&mut future).unwrap();
         }
-        let tokens = save_pinned(future.as_mut()).unwrap();
+        let tokens = save(&mut future).unwrap();
         drop(future);
-        let mut future = restore_pinned(counter.run(0), tokens).unwrap();
-        assert_eq!(finish_pinned(future.as_mut()), result);
+        let mut future = restore(counter.run(0), tokens).unwrap();
+        assert_eq!(finish(future.as_mut()), result);
         drop(future);
         assert_eq!((counter.value, &counter.log), (expected.value, &expected.log));
     }
