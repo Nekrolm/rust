@@ -26,7 +26,8 @@ run() {
 expected="Ann paid 90 for 2 items, 0.2 kg [gift]"
 restored=0
 for from in debug release wasm32; do
-    for polls in 0 1 2 3 4; do
+    # From 10 on this is the future that holds references.
+    for polls in 0 1 2 3 4 10 11 12 13 14; do
         snapshot=$(run "$from" save "$polls")
         for to in debug release wasm32; do
             result=$(run "$to" finish "$snapshot")

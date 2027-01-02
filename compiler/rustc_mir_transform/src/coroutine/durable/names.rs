@@ -91,7 +91,8 @@ impl Names {
     /// Only what is `#[durable]` counts, so that it does not matter which other closures there are.
     pub(super) fn anonymous_name(&self, tcx: TyCtxt<'_>) -> Option<Symbol> {
         let source = tcx.coroutine_source_def_id(self.coroutine.to_def_id()).expect_local();
-        if !tcx.is_closure_like(source.to_def_id()) || find_attr!(tcx, source, Durable(_, Some(_)))
+        if !tcx.is_closure_like(source.to_def_id())
+            || find_attr!(tcx, source, Durable { name: Some(_), .. })
         {
             return None;
         }
@@ -268,7 +269,7 @@ impl<'tcx> Visitor<'tcx> for AnonymousCollector<'tcx> {
 
     fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
         if let hir::ExprKind::Closure(closure) = expr.kind
-            && find_attr!(self.tcx, closure.def_id, Durable(_, None))
+            && find_attr!(self.tcx, closure.def_id, Durable { name: None, .. })
         {
             let name = match closure.kind {
                 hir::ClosureKind::CoroutineClosure(_) => "{async closure}",

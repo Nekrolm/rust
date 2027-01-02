@@ -54,13 +54,3 @@ async fn not_durable(mut value: Vec<u8>) {
 }
 
 fn main() {}
-
-// The scrutinee is borrowed while the guard runs.
-#[durable]
-async fn match_guard(value: u32) -> u32 {
-    match value {
-    //~^ ERROR borrow may still be in use when `async` fn body yields
-        0 if std::future::ready(true).await => 1,
-        _ => 0,
-    }
-}

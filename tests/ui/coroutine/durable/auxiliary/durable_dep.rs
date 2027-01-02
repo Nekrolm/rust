@@ -14,6 +14,12 @@ pub async fn twice<T: Durable + Clone>(value: T) -> (T, T) {
     (first, value)
 }
 
+#[durable(pinned)]
+pub async fn len(text: &String) -> usize {
+    yield_now().await;
+    text.len()
+}
+
 pub fn block<T: Durable + Clone + Unpin>(
     value: T,
 ) -> impl Future<Output = (T, T)> + Durable + Unpin {

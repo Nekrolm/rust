@@ -406,6 +406,26 @@ pub trait Interner:
         false
     }
 
+    /// Whether this is the coroutine of a `#[durable(pinned)] async fn`.
+    fn coroutine_is_durable_pinned(self, def_id: Self::CoroutineId) -> bool {
+        self.coroutine_is_durable(def_id)
+            && matches!(self.coroutine_movability(def_id), Movability::Static)
+    }
+
+    /// The types which have to be `DurablePinned` for this coroutine to be `DurablePinned`, if
+    /// `coroutine_is_durable_pinned` holds for it.
+    fn coroutine_durable_types(
+        self,
+        _def_id: Self::CoroutineId,
+    ) -> ty::EarlyBinder<Self, ty::Binder<Self, ty::CoroutineWitnessTypes<Self>>> {
+        unimplemented!("durable coroutines are not supported")
+    }
+
+    /// Whether the coroutine of a `#[durable(pinned)] async fn` has no references as arguments.
+    fn durable_coroutine_is_owned(self, _def_id: Self::CoroutineId) -> bool {
+        unimplemented!("durable coroutines are not supported")
+    }
+
     fn coroutine_for_closure(self, def_id: Self::CoroutineClosureId) -> Self::CoroutineId;
 
     fn generics_require_sized_self(self, def_id: Self::DefId) -> bool;

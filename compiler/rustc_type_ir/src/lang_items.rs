@@ -44,6 +44,8 @@ pub enum SolverTraitLangItem {
     DiscriminantKind,
     Drop,
     Durable,
+    DurableOwned,
+    DurablePinned,
     Eq,
     Field,
     Fn,

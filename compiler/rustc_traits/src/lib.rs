@@ -24,4 +24,6 @@ pub fn provide(p: &mut Providers) {
     type_op::provide(p);
     p.codegen_select_candidate = codegen::codegen_select_candidate;
     p.coroutine_hidden_types = coroutine_witnesses::coroutine_hidden_types;
+    p.coroutine_durable_types = coroutine_witnesses::coroutine_durable_types;
+    p.durable_external_args = coroutine_witnesses::durable_external_args;
 }

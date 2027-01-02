@@ -14,26 +14,73 @@ pub(crate) fn coroutine_hidden_types<'tcx>(
     def_id: DefId,
 ) -> ty::EarlyBinder<'tcx, ty::Binder<'tcx, ty::CoroutineWitnessTypes<TyCtxt<'tcx>>>> {
     let coroutine_layout = tcx.mir_coroutine_witnesses(def_id);
+    let tys = coroutine_layout
+        .as_ref()
+        .map_or_else(|| [].iter(), |l| l.field_tys.iter())
+        .filter(|decl| !decl.ignore_for_traits)
+        .map(|decl| decl.ty);
+    bind_witness_types(tcx, def_id, tys)
+}
+
+/// Like [`coroutine_hidden_types`], but for the `DurablePinned` trait only, and including the upvars.
+pub(crate) fn coroutine_durable_types<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+) -> ty::EarlyBinder<'tcx, ty::Binder<'tcx, ty::CoroutineWitnessTypes<TyCtxt<'tcx>>>> {
+    let coroutine_layout = tcx.mir_coroutine_witnesses(def_id);
+    let locals = coroutine_layout
+        .as_ref()
+        .map_or_else(|| [].iter(), |l| l.field_tys.iter())
+        .filter(|decl| !decl.ignore_for_durable)
+        .map(|decl| decl.ty);
+
+    let fn_def_id = tcx.parent(def_id);
+    let args = tcx
+        .fn_sig(fn_def_id)
+        .instantiate_identity()
+        .skip_norm_wip()
+        .skip_binder()
+        .inputs()
+        .iter()
+        .zip(tcx.durable_external_args(fn_def_id))
+        .filter(|&(_, is_external)| !is_external)
+        .map(|(&ty, _)| fold_regions(tcx, ty, |_, _| tcx.lifetimes.re_erased));
+    bind_witness_types(tcx, def_id, args.chain(locals))
+}
+
+pub(crate) fn durable_external_args<'tcx>(tcx: TyCtxt<'tcx>, fn_def_id: DefId) -> Vec<bool> {
+    let typing_env = ty::TypingEnv::non_body_analysis(tcx, fn_def_id);
+    let sig = tcx.fn_sig(fn_def_id).instantiate_identity().skip_norm_wip();
+    let sig = tcx.erase_and_anonymize_regions(tcx.instantiate_bound_regions_with_erased(sig));
+    let is_external = |ty: Ty<'tcx>| {
+        // These do not change, so a future that is restored can use what its arguments are then. That
+        // would not work for other types which contain references, like iterators.
+        ty.is_ref()
+            || ty.has_erased_regions()
+                && tcx.type_is_copy_modulo_regions(typing_env, ty)
+                && ty.is_freeze(tcx, typing_env)
+    };
+    sig.inputs().iter().copied().map(is_external).collect()
+}
+
+fn bind_witness_types<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+    tys: impl Iterator<Item = Ty<'tcx>>,
+) -> ty::EarlyBinder<'tcx, ty::Binder<'tcx, ty::CoroutineWitnessTypes<TyCtxt<'tcx>>>> {
     let mut vars = vec![];
-    let bound_tys = tcx.mk_type_list_from_iter(
-        coroutine_layout
-            .as_ref()
-            .map_or_else(|| [].iter(), |l| l.field_tys.iter())
-            .filter(|decl| !decl.ignore_for_traits)
-            .map(|decl| {
-                let ty = fold_regions(tcx, decl.ty, |re, debruijn| {
-                    assert_eq!(re, tcx.lifetimes.re_erased);
-                    let var = ty::BoundVar::from_usize(vars.len());
-                    vars.push(ty::BoundVariableKind::Region(ty::BoundRegionKind::Anon));
-                    ty::Region::new_bound(
-                        tcx,
-                        debruijn,
-                        ty::BoundRegion { var, kind: ty::BoundRegionKind::Anon },
-                    )
-                });
-                ty
-            }),
-    );
+    let bound_tys = tcx.mk_type_list_from_iter(tys.map(|ty| {
+        fold_regions(tcx, ty, |re, debruijn| {
+            assert_eq!(re, tcx.lifetimes.re_erased);
+            let var = ty::BoundVar::from_usize(vars.len());
+            vars.push(ty::BoundVariableKind::Region(ty::BoundRegionKind::Anon));
+            ty::Region::new_bound(
+                tcx,
+                debruijn,
+                ty::BoundRegion { var, kind: ty::BoundRegionKind::Anon },
+            )
+        })
+    }));
 
     let assumptions = compute_assumptions(tcx, def_id, bound_tys);
 

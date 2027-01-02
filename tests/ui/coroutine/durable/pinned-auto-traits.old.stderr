@@ -1,0 +1,48 @@
+error[E0277]: `{async fn body of plain()}` cannot be unpinned
+  --> $DIR/pinned-auto-traits.rs:33:18
+   |
+LL | async fn plain(x: u32) -> u32 {
+   |                           --- within this `impl Future<Output = u32> + DurablePinned + DurableOwned`
+...
+LL |     assert_unpin(plain(1));
+   |     ------------ ^^^^^^^^ within `impl Future<Output = u32> + DurablePinned + DurableOwned`, the trait `Unpin` is not implemented for `{async fn body of plain()}`
+   |     |
+   |     required by a bound introduced by this call
+   |
+   = note: consider using the `pin!` macro
+           consider using `Box::pin` if you need to access the pinned value outside of the current scope
+note: required because it appears within the type `impl Future<Output = u32> + DurablePinned + DurableOwned`
+  --> $DIR/pinned-auto-traits.rs:18:27
+   |
+LL | async fn plain(x: u32) -> u32 {
+   |                           ^^^
+note: required by a bound in `assert_unpin`
+  --> $DIR/pinned-auto-traits.rs:28:20
+   |
+LL | fn assert_unpin<T: Unpin>(_: T) {}
+   |                    ^^^^^ required by this bound in `assert_unpin`
+
+error: future cannot be sent between threads safely
+  --> $DIR/pinned-auto-traits.rs:35:17
+   |
+LL |     assert_send(by_ref(&x));
+   |                 ^^^^^^^^^^ future returned by `by_ref` is not `Send`
+   |
+   = help: the trait `Sync` is not implemented for `Cell<u32>`
+   = note: if you want to do aliasing and mutation between multiple threads, use `std::sync::RwLock` or `std::sync::atomic::AtomicU32` instead
+note: future is not `Send` as this value is used across an await
+  --> $DIR/pinned-auto-traits.rs:24:17
+   |
+LL | async fn by_ref(x: &Cell<u32>) -> u32 {
+   |                 - has type `&Cell<u32>` which is not `Send`
+LL |     yield_now().await;
+   |                 ^^^^^ await occurs here, with `x` maybe used later
+note: required by a bound in `assert_send`
+  --> $DIR/pinned-auto-traits.rs:29:19
+   |
+LL | fn assert_send<T: Send>(_: T) {}
+   |                   ^^^^ required by this bound in `assert_send`
+
+error: aborting due to 2 previous errors
+
+For more information about this error, try `rustc --explain E0277`.

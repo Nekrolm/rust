@@ -288,7 +288,9 @@ where
     let cx = ecx.cx();
     match ty.kind() {
         // Upvars are saved one by one, so there is no need for tuples to be `Durable`.
-        ty::Coroutine(def_id, args) if cx.coroutine_is_durable(def_id) => {
+        ty::Coroutine(def_id, args)
+            if cx.coroutine_is_durable(def_id) && !cx.coroutine_is_durable_pinned(def_id) =>
+        {
             let mut tys = args.as_coroutine().upvar_tys().to_vec();
             tys.push(Ty::new_coroutine_witness_for_coroutine(cx, def_id, args));
             Ok(ty::Binder::dummy(tys))
@@ -296,6 +298,31 @@ where
 
         ty::CoroutineWitness(def_id, args) => Ok(cx
             .coroutine_hidden_types(def_id)
+            .instantiate(cx, args)
+            .skip_norm_wip()
+            .map_bound(|bound| bound.types.to_vec())),
+
+        // Everything else uses impls from libraries.
+        _ => Err(NoSolution),
+    }
+}
+
+// NOTE: Keep this in sync with `SelectionContext::durable_pinned_conditions` in the old solver.
+#[instrument(level = "trace", skip(ecx), ret)]
+pub(in crate::solve) fn instantiate_constituent_tys_for_durable_pinned_trait<D, I>(
+    ecx: &EvalCtxt<'_, D>,
+    ty: I::Ty,
+) -> Result<ty::Binder<I, Vec<I::Ty>>, NoSolution>
+where
+    D: SolverDelegate<Interner = I>,
+    I: Interner,
+{
+    let cx = ecx.cx();
+    match ty.kind() {
+        // This includes the upvars. Which of them have to be saved depends on their types in the
+        // generic signature, so it has to be decided before they are instantiated.
+        ty::Coroutine(def_id, args) if cx.coroutine_is_durable_pinned(def_id) => Ok(cx
+            .coroutine_durable_types(def_id)
             .instantiate(cx, args)
             .skip_norm_wip()
             .map_bound(|bound| bound.types.to_vec())),

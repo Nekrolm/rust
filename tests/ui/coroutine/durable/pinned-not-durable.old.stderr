@@ -1,0 +1,91 @@
+error[E0277]: the trait bound `NotDurable: durable_rt::Durable` is not satisfied
+  --> $DIR/pinned-not-durable.rs:17:17
+   |
+LL | async fn local() {
+   |                 ^ unsatisfied trait bound
+   |
+help: the trait `durable_rt::Durable` is not implemented for `NotDurable`
+  --> $DIR/pinned-not-durable.rs:14:1
+   |
+LL | struct NotDurable;
+   | ^^^^^^^^^^^^^^^^^
+note: future does not implement `durable_rt::DurablePinned` as this value is used across an await
+  --> $DIR/pinned-not-durable.rs:21:17
+   |
+LL |     let value = NotDurable;
+   |         ----- has type `NotDurable` which does not implement `durable_rt::DurablePinned`
+LL |     let r = &value;
+LL |     yield_now().await;
+   |                 ^^^^^ await occurs here, with `value` maybe used later
+
+error[E0277]: the trait bound `NotDurable: durable_rt::Durable` is not satisfied
+  --> $DIR/pinned-not-durable.rs:26:37
+   |
+LL | async fn argument(value: NotDurable) {
+   |                                     ^ unsatisfied trait bound
+   |
+help: the trait `durable_rt::Durable` is not implemented for `NotDurable`
+  --> $DIR/pinned-not-durable.rs:14:1
+   |
+LL | struct NotDurable;
+   | ^^^^^^^^^^^^^^^^^
+note: future does not implement `durable_rt::DurablePinned` as this value is used across an await
+  --> $DIR/pinned-not-durable.rs:28:17
+   |
+LL | async fn argument(value: NotDurable) {
+   |                   ----- has type `NotDurable` which does not implement `durable_rt::DurablePinned`
+LL |
+LL |     yield_now().await;
+   |                 ^^^^^ await occurs here, with `value` maybe used later
+
+error[E0277]: the trait bound `impl Future<Output = ()> + durable_rt::DurablePinned + durable_rt::DurableOwned: durable_rt::Durable` is not satisfied in `{async fn body of movable()}`
+  --> $DIR/pinned-not-durable.rs:41:19
+   |
+LL |   async fn movable() {
+   |  ___________________^-
+   | |                   |
+   | |                   unsatisfied trait bound
+LL | |
+LL | |     pinned().await;
+LL | | }
+   | |_- within this `{async fn body of movable()}`
+   |
+   = help: within `{async fn body of movable()}`, the trait `durable_rt::Durable` is not implemented for `impl Future<Output = ()> + durable_rt::DurablePinned + durable_rt::DurableOwned`
+note: future does not implement `durable_rt::Durable` as it awaits another future which does not implement `durable_rt::Durable`
+  --> $DIR/pinned-not-durable.rs:43:5
+   |
+LL |     pinned().await;
+   |     ^^^^^^^^ await occurs here on type `impl Future<Output = ()> + durable_rt::DurablePinned + durable_rt::DurableOwned`, which does not implement `durable_rt::Durable`
+
+error[E0277]: the trait bound `impl Future<Output = ()> + durable_rt::DurablePinned + durable_rt::DurableOwned: durable_rt::Durable` is not satisfied
+  --> $DIR/pinned-not-durable.rs:58:20
+   |
+LL |     assert_durable(pinned());
+   |     -------------- ^^^^^^^^ the trait `durable_rt::Durable` is not implemented for `impl Future<Output = ()> + durable_rt::DurablePinned + durable_rt::DurableOwned`
+   |     |
+   |     required by a bound introduced by this call
+   |
+note: required by a bound in `assert_durable`
+  --> $DIR/pinned-not-durable.rs:51:22
+   |
+LL | fn assert_durable<T: Durable>(_: T) {}
+   |                      ^^^^^^^ required by this bound in `assert_durable`
+
+error[E0277]: the trait bound `impl Future<Output = u32> + durable_rt::DurablePinned: durable_rt::DurableOwned` is not satisfied
+  --> $DIR/pinned-not-durable.rs:62:18
+   |
+LL |     assert_owned(by_ref(&NotDurable));
+   |     ------------ ^^^^^^^^^^^^^^^^^^^ the trait `durable_rt::Durable` is not implemented for `impl Future<Output = u32> + durable_rt::DurablePinned`
+   |     |
+   |     required by a bound introduced by this call
+   |
+   = note: required for `impl Future<Output = u32> + durable_rt::DurablePinned` to implement `durable_rt::DurableOwned`
+note: required by a bound in `assert_owned`
+  --> $DIR/pinned-not-durable.rs:53:20
+   |
+LL | fn assert_owned<T: DurableOwned>(_: T) {}
+   |                    ^^^^^^^^^^^^ required by this bound in `assert_owned`
+
+error: aborting due to 5 previous errors
+
+For more information about this error, try `rustc --explain E0277`.

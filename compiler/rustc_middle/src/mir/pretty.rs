@@ -579,7 +579,7 @@ fn write_coroutine_layout<'tcx>(
 
     writeln!(w, "{INDENT}coroutine layout {{")?;
 
-    for (field, CoroutineSavedTy { ty, source_info, ignore_for_traits, debuginfo_name: _ }) in
+    for (field, CoroutineSavedTy { ty, source_info, ignore_for_traits, .. }) in
         field_tys.iter_enumerated()
     {
         let ignore_for_traits = if *ignore_for_traits { " (ignored for traits)" } else { "" };

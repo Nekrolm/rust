@@ -63,7 +63,7 @@ LL | |     };
    |
    = help: within `{async block@$DIR/block-not-durable.rs:36:5: 36:10}`, the trait `Durable` is not implemented for `&String`
 help: the trait `Durable` is implemented for `String`
-  --> $DIR/auxiliary/durable_rt.rs:172:1
+  --> $DIR/auxiliary/durable_rt.rs:232:1
    |
 LL | unsafe impl Durable for String {
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -154,7 +154,7 @@ LL | |     };
    |
    = help: within `{async closure body@$DIR/block-not-durable.rs:68:14: 71:6}`, the trait `Durable` is not implemented for `&String`
 help: the trait `Durable` is implemented for `String`
-  --> $DIR/auxiliary/durable_rt.rs:172:1
+  --> $DIR/auxiliary/durable_rt.rs:232:1
    |
 LL | unsafe impl Durable for String {
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

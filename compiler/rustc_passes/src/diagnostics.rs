@@ -95,6 +95,15 @@ pub(crate) struct DurableNotAsync {
 }
 
 #[derive(Diagnostic)]
+#[diag("`#[durable(pinned)]` can only be applied to an `async fn`")]
+pub(crate) struct DurablePinnedNotFn {
+    #[primary_span]
+    pub attr_span: Span,
+    #[label("not a function")]
+    pub span: Span,
+}
+
+#[derive(Diagnostic)]
 #[diag("conflicting representation hints", code = E0566)]
 pub(crate) struct ReprConflicting {
     #[primary_span]

@@ -42,9 +42,10 @@ pub(super) fn captures<'tcx>(
         }
         _ => (&[][..], upvars),
     };
-    let all = args.iter().chain(captures).map(|capture| {
-        (capture.to_symbol(), tcx.hir_span(capture.get_root_variable()))
-    });
+    let all = args
+        .iter()
+        .chain(captures)
+        .map(|capture| (capture.to_symbol(), tcx.hir_span(capture.get_root_variable())));
     (all.collect(), args.len())
 }
 
@@ -118,11 +119,7 @@ impl<'tcx> MutVisitor<'tcx> for ReplaceCaptures<'_, 'tcx> {
 
 /// A drop of the whole coroutine stands for drops of all its upvars. Puts drops of `captures` in front
 /// of it. If one of them panics then the others still have to be dropped.
-fn drop_captures<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    body: &mut Body<'tcx>,
-    captures: &[(Local, FieldIdx)],
-) {
+fn drop_captures<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>, captures: &[(Local, FieldIdx)]) {
     let typing_env = body.typing_env(tcx);
     let needs_drop: Vec<Local> = captures
         .iter()

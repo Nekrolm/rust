@@ -357,8 +357,10 @@ pub(super) fn compute_layout<'tcx>(
     } = liveness;
 
     // Everything that a durable coroutine stores is saved, including addresses of statics. They must
-    // not escape the check that they are `Durable`.
-    let ignore_static_refs = !tcx.coroutine_is_durable(body.source.def_id());
+    // not escape the check that they are `Durable`. If it is pinned then they are handled like other
+    // references.
+    let ignore_static_refs = !tcx.coroutine_is_durable(body.source.def_id())
+        || tcx.coroutine_is_durable_pinned(body.source.def_id());
 
     // Gather live local types.
     let mut tys: IndexVec<CoroutineSavedLocal, CoroutineSavedTy<'_>> = saved_locals
@@ -388,6 +390,7 @@ pub(super) fn compute_layout<'tcx>(
                 ty: decl.ty,
                 source_info: decl.source_info,
                 ignore_for_traits,
+                ignore_for_durable: false,
                 // Will be set later when walking debuginfo.
                 debuginfo_name: None,
             }
@@ -488,7 +491,9 @@ pub(crate) fn mir_coroutine_witnesses<'tcx>(
     // `remap` gives a mapping from local indices onto coroutine struct indices
     // `storage_liveness` tells us which locals have live storage at suspension points
     let (remap, mut coroutine_layout, _) = compute_layout(tcx, liveness_info, body);
-    if tcx.coroutine_is_durable(def_id.to_def_id()) {
+    if tcx.coroutine_is_durable_pinned(def_id.to_def_id()) {
+        super::durable::ignore_references(tcx, body, &remap, &mut coroutine_layout);
+    } else if tcx.coroutine_is_durable(def_id.to_def_id()) {
         super::durable::ignore_moved_locals(tcx, body, &remap, &mut coroutine_layout);
     }
 

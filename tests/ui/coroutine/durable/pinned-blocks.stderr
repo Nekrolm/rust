@@ -1,0 +1,18 @@
+error: `#[durable(pinned)]` can only be applied to an `async fn`
+  --> $DIR/pinned-blocks.rs:7:5
+   |
+LL |     #[durable(pinned)]
+   |     ^^^^^^^^^^^^^^^^^^
+LL |     async {};
+   |     -------- not a function
+
+error: `#[durable(pinned)]` can only be applied to an `async fn`
+  --> $DIR/pinned-blocks.rs:9:5
+   |
+LL |     #[durable(pinned)]
+   |     ^^^^^^^^^^^^^^^^^^
+LL |     async || {};
+   |     ----------- not a function
+
+error: aborting due to 2 previous errors
+

@@ -1028,6 +1028,22 @@ rustc_queries! {
         desc { "looking up the hidden types stored across await points in a coroutine" }
     }
 
+    /// The types of all values that the coroutine of a `#[durable(pinned)] async fn` stores, apart
+    /// from the references that are restored by borrowing again.
+    query coroutine_durable_types(
+        def_id: DefId,
+    ) -> ty::EarlyBinder<'tcx, ty::Binder<'tcx, ty::CoroutineWitnessTypes<TyCtxt<'tcx>>>> {
+        desc { "looking up the types that a durable coroutine has to save" }
+    }
+
+    /// For each argument of a `#[durable(pinned)] async fn` whether it is a reference, or a value
+    /// that consists of references. These are not saved. Whoever restores the future has to provide
+    /// them.
+    query durable_external_args(def_id: DefId) -> &'tcx Vec<bool> {
+        arena_cache
+        desc { "looking up the references among the arguments of `{}`", tcx.def_path_str(def_id) }
+    }
+
     /// Gets a map with the variances of every item in the local crate.
     ///
     /// <div class="warning">

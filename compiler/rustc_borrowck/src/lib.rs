@@ -1009,10 +1009,16 @@ impl<'a, 'tcx> ResultsVisitor<'tcx, Borrowck<'a, 'tcx>> for MirBorrowckCtxt<'a, 
         match term.kind {
             TerminatorKind::Yield { value: _, resume: _, resume_arg: _, drop: _ } => {
                 if self.movable_coroutine {
-                    // Look for any active borrows to locals
+                    // Look for any active borrows to locals. Fake borrows do not exist at run time, so
+                    // it does not matter if the coroutine is moved while one of them is active. They
+                    // keep the scrutinee of a `match` from being changed by a guard, which may contain
+                    // an `.await`. Other movable coroutines still reject them.
+                    let is_durable = self.infcx.tcx.coroutine_is_durable(self.body.source.def_id());
                     for i in state.borrows.iter() {
                         let borrow = &self.borrow_set[i];
-                        self.check_for_local_borrow(borrow, span);
+                        if !is_durable || !matches!(borrow.kind, BorrowKind::Fake(_)) {
+                            self.check_for_local_borrow(borrow, span);
+                        }
                     }
                 }
             }
@@ -1867,10 +1873,17 @@ impl<'a, 'tcx> MirBorrowckCtxt<'a, '_, 'tcx> {
         debug!("check_for_local_borrow({:?})", borrow);
 
         if borrow_of_local_data(borrow.borrowed_place) {
-            let err = self.cannot_borrow_across_coroutine_yield(
+            let mut err = self.cannot_borrow_across_coroutine_yield(
                 self.retrieve_borrow_spans(borrow).var_or_use(),
                 yield_span,
             );
+            let tcx = self.infcx.tcx;
+            let def_id = self.body.source.def_id();
+            if tcx.coroutine_is_durable(def_id)
+                && !tcx.is_closure_like(tcx.coroutine_source_def_id(def_id))
+            {
+                err.help("a `#[durable(pinned)]` future can hold borrows, but it cannot be moved");
+            }
 
             self.buffer_error(err);
         }
