@@ -1009,10 +1009,16 @@ impl<'a, 'tcx> ResultsVisitor<'tcx, Borrowck<'a, 'tcx>> for MirBorrowckCtxt<'a, 
         match term.kind {
             TerminatorKind::Yield { value: _, resume: _, resume_arg: _, drop: _ } => {
                 if self.movable_coroutine {
-                    // Look for any active borrows to locals
+                    // Look for any active borrows to locals. Fake borrows do not exist at run time, so
+                    // it does not matter if the coroutine is moved while one of them is active. They
+                    // keep the scrutinee of a `match` from being changed by a guard, which may contain
+                    // an `.await`. Other movable coroutines still reject them.
+                    let is_durable = self.infcx.tcx.coroutine_is_durable(self.body.source.def_id());
                     for i in state.borrows.iter() {
                         let borrow = &self.borrow_set[i];
-                        self.check_for_local_borrow(borrow, span);
+                        if !is_durable || !matches!(borrow.kind, BorrowKind::Fake(_)) {
+                            self.check_for_local_borrow(borrow, span);
+                        }
                     }
                 }
             }
