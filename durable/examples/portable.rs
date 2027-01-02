@@ -113,14 +113,22 @@ impl Shop {
     }
 }
 
-const SHOP: Shop = Shop { factor: 1 };
+static SHOP: Shop = Shop { factor: 1 };
+
+/// This owns everything but the shop, so it can be saved.
+#[durable]
+async fn order_from_shop(customer: String, names: Vec<String>, note: Option<String>) -> String {
+    SHOP.order(customer, names, note).await
+}
+
 const POLLS: u32 = 5;
 const WITH_REFERENCES: u32 = 10;
 
 fn save(polls: u32) -> Result<Vec<u8>, Error> {
     let names = vec!["tea".to_owned(), "coffee".to_owned()];
     if polls >= WITH_REFERENCES {
-        let mut future = Box::pin(SHOP.order("Ann".to_owned(), names, Some("gift".to_owned())));
+        let mut future =
+            Box::pin(order_from_shop("Ann".to_owned(), names, Some("gift".to_owned())));
         for poll in WITH_REFERENCES + 1..=polls {
             assert_eq!(durable::poll_once(&mut future).is_ready(), poll == WITH_REFERENCES + POLLS);
         }
@@ -136,8 +144,7 @@ fn save(polls: u32) -> Result<Vec<u8>, Error> {
 fn finish(snapshot: &[u8]) -> Result<String, Error> {
     match unsafe { durable::restore_like(order, snapshot) } {
         Err(Error::FunctionMismatch { .. }) => {
-            let new = SHOP.order(String::new(), Vec::new(), None);
-            Ok(run(unsafe { durable::restore(new, snapshot)? }))
+            Ok(run(unsafe { durable::restore_like(order_from_shop, snapshot)? }))
         }
         future => Ok(run(future?)),
     }

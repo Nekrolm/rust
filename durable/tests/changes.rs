@@ -5,7 +5,9 @@
 use std::pin::pin;
 use std::task::Poll;
 
-use durable::{Durable, Error, block_on, poll_once, restore_compatible_like, restore_like, save};
+use durable::{
+    Durable, Error, Owned, block_on, poll_once, restore_compatible_like, restore_like, save,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
@@ -169,7 +171,7 @@ mod removed_state {
     }
 }
 
-fn snapshot(future: impl Future + Durable) -> Vec<u8> {
+fn snapshot(future: impl Future + Durable<Refs = Owned>) -> Vec<u8> {
     let mut future = pin!(future);
     assert!(poll_once(&mut future).is_pending());
     save(future).unwrap()
