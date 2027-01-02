@@ -38,9 +38,7 @@ async fn fetch_price(name: String) -> Item {
 async fn order(customer: String, mut names: Vec<String>) -> Result<String, String> {
     let mut items = Vec::new();
     while let Some(name) = names.pop() {
-        // Not `items.push(fetch_price(name).await)`, which borrows `items` across the `.await`.
-        let item = fetch_price(name).await;
-        items.push(item);
+        items.push(fetch_price(name).await);
     }
 
     let total: u64 = items.iter().map(|item| item.price).sum();
@@ -59,17 +57,18 @@ const DONE: u8 = 0;
 const INTERRUPTED: u8 = 3;
 
 fn run(file: &Path, exit_after: Option<u32>) -> Result<(), Box<dyn Error>> {
-    let future = if file.exists() {
+    let mut future = if file.exists() {
         log("continuing");
         // SAFETY: Nobody else writes to this file.
         unsafe { durable::restore_like(order, &fs::read(file)?)? }
     } else {
         log("starting");
-        order("Ann".to_owned(), vec!["tea".to_owned(), "coffee".to_owned(), "cake".to_owned()])
+        let names = vec!["tea".to_owned(), "coffee".to_owned(), "cake".to_owned()];
+        Box::pin(order("Ann".to_owned(), names))
     };
 
     let mut checkpoints = 0;
-    let result = durable::block_on_with_checkpoints(future, |snapshot| {
+    let result = durable::block_on_with_checkpoints(future.as_mut(), |snapshot| {
         // The file must always contain a complete snapshot.
         let temporary = file.with_extension("tmp");
         fs::write(&temporary, snapshot)?;

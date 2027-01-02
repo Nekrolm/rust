@@ -2,19 +2,23 @@
 //!
 //! Types like `Pin<Box<F>>` cannot implement [`Durable`] themselves, as that would overlap with the
 //! implementation for everything that is serializable.
+//!
+//! All of these put the futures on the heap. So they can be restored one after another, and it does not
+//! matter that what contains them is moved before it has been pinned. Nobody could provide references
+//! from outside for the futures in there, so they must be [`Owned`].
 
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use crate::{Durable, Error, Reader, Writer, restore_value};
+use crate::{Durable, Error, Owned, Reader, Writer, restore_value};
 
 /// A durable future on the heap. Recursive functions need this.
 #[must_use = "futures do nothing unless polled"]
 pub struct Boxed<F>(Pin<Box<F>>);
 
 /// Puts a durable future on the heap, like `Box::pin`.
-pub fn boxed<F: Future + Durable>(future: F) -> Boxed<F> {
+pub fn boxed<F: Future + Durable<Refs = Owned>>(future: F) -> Boxed<F> {
     Boxed(Box::pin(future))
 }
 
@@ -26,9 +30,12 @@ impl<F: Future> Future for Boxed<F> {
     }
 }
 
-unsafe impl<F: Durable> Durable for Boxed<F> {
-    fn save(&self, out: &mut Writer) -> Result<(), Error> {
-        F::save(&self.0, out)
+unsafe impl<F: Durable<Refs = Owned>> Durable for Boxed<F> {
+    type Refs = Owned;
+
+    unsafe fn save(this: *const Self, out: &mut Writer) -> Result<(), Error> {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { F::save(&*(*this).0, out) }
     }
 
     unsafe fn restore(slot: *mut Self, src: &mut Reader<'_>) -> Result<(), Error> {
@@ -41,21 +48,30 @@ unsafe impl<F: Durable> Durable for Boxed<F> {
         }
         Ok(())
     }
+
+    unsafe fn attach(this: *mut Self) -> Result<(), Error> {
+        // SAFETY: The future is not moved. The rest is guaranteed by the caller.
+        unsafe { F::attach((*this).0.as_mut().get_unchecked_mut()) }
+    }
 }
 
 /// A future together with its output, once it has one.
 enum MaybeDone<F: Future> {
-    Pending(F),
+    Pending(Boxed<F>),
     Done(F::Output),
     /// The output has been taken.
     Gone,
 }
 
-impl<F: Future + Unpin> MaybeDone<F> {
+impl<F: Future> MaybeDone<F> {
+    fn new(future: F) -> Self {
+        MaybeDone::Pending(Boxed(Box::pin(future)))
+    }
+
     /// Returns whether the future is done.
     fn poll(&mut self, cx: &mut Context<'_>) -> bool {
         if let MaybeDone::Pending(future) = self {
-            match Pin::new(future).poll(cx) {
+            match future.0.as_mut().poll(cx) {
                 Poll::Ready(output) => *self = MaybeDone::Done(output),
                 Poll::Pending => return false,
             }
@@ -71,22 +87,30 @@ impl<F: Future + Unpin> MaybeDone<F> {
     }
 }
 
-unsafe impl<F: Future<Output: Durable> + Durable> Durable for MaybeDone<F> {
-    fn save(&self, out: &mut Writer) -> Result<(), Error> {
-        match self {
-            MaybeDone::Pending(future) => {
-                out.write_array(2);
-                out.write("pending")?;
-                future.save(out)
-            }
-            MaybeDone::Done(output) => {
-                out.write_array(2);
-                out.write("done")?;
-                output.save(out)
-            }
-            MaybeDone::Gone => {
-                out.write_array(1);
-                out.write("gone")
+unsafe impl<F> Durable for MaybeDone<F>
+where
+    F: Future<Output: Durable<Refs = Owned>> + Durable<Refs = Owned>,
+{
+    type Refs = Owned;
+
+    unsafe fn save(this: *const Self, out: &mut Writer) -> Result<(), Error> {
+        // SAFETY: Guaranteed by the caller.
+        unsafe {
+            match &*this {
+                MaybeDone::Pending(future) => {
+                    out.write_array(2);
+                    out.write("pending")?;
+                    Durable::save(future, out)
+                }
+                MaybeDone::Done(output) => {
+                    out.write_array(2);
+                    out.write("done")?;
+                    Durable::save(output, out)
+                }
+                MaybeDone::Gone => {
+                    out.write_array(1);
+                    out.write("gone")
+                }
             }
         }
     }
@@ -94,7 +118,7 @@ unsafe impl<F: Future<Output: Durable> + Durable> Durable for MaybeDone<F> {
     unsafe fn restore(slot: *mut Self, src: &mut Reader<'_>) -> Result<(), Error> {
         let len = src.read_array()?;
         let state: String = src.read()?;
-        // SAFETY: Guaranteed by the caller.
+        // SAFETY: Guaranteed by the caller. The output is moved, but not after `attach`.
         unsafe {
             slot.write(match (&*state, len) {
                 ("pending", 2) => MaybeDone::Pending(restore_value(src)?),
@@ -104,6 +128,17 @@ unsafe impl<F: Future<Output: Durable> + Durable> Durable for MaybeDone<F> {
             });
         }
         Ok(())
+    }
+
+    unsafe fn attach(this: *mut Self) -> Result<(), Error> {
+        // SAFETY: Guaranteed by the caller.
+        unsafe {
+            match &mut *this {
+                MaybeDone::Pending(future) => Durable::attach(future),
+                MaybeDone::Done(output) => Durable::attach(output),
+                MaybeDone::Gone => Ok(()),
+            }
+        }
     }
 }
 
@@ -118,16 +153,16 @@ pub struct Join<A: Future, B: Future> {
 /// well, because one of the futures may be done while the other one is suspended.
 pub fn join<A, B>(a: A, b: B) -> Join<A, B>
 where
-    A: Future<Output: Durable> + Durable + Unpin,
-    B: Future<Output: Durable> + Durable + Unpin,
+    A: Future<Output: Durable<Refs = Owned>> + Durable<Refs = Owned>,
+    B: Future<Output: Durable<Refs = Owned>> + Durable<Refs = Owned>,
 {
-    Join { a: MaybeDone::Pending(a), b: MaybeDone::Pending(b) }
+    Join { a: MaybeDone::new(a), b: MaybeDone::new(b) }
 }
 
-// Nothing in here is ever pinned, and outputs do not have to be `Unpin`.
-impl<A: Future + Unpin, B: Future + Unpin> Unpin for Join<A, B> {}
+// The futures are pinned on the heap, and outputs are never pinned.
+impl<A: Future, B: Future> Unpin for Join<A, B> {}
 
-impl<A: Future + Unpin, B: Future + Unpin> Future for Join<A, B> {
+impl<A: Future, B: Future> Future for Join<A, B> {
     type Output = (A::Output, B::Output);
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -143,13 +178,18 @@ impl<A: Future + Unpin, B: Future + Unpin> Future for Join<A, B> {
 
 unsafe impl<A, B> Durable for Join<A, B>
 where
-    A: Future<Output: Durable> + Durable,
-    B: Future<Output: Durable> + Durable,
+    A: Future<Output: Durable<Refs = Owned>> + Durable<Refs = Owned>,
+    B: Future<Output: Durable<Refs = Owned>> + Durable<Refs = Owned>,
 {
-    fn save(&self, out: &mut Writer) -> Result<(), Error> {
+    type Refs = Owned;
+
+    unsafe fn save(this: *const Self, out: &mut Writer) -> Result<(), Error> {
         out.write_array(2);
-        self.a.save(out)?;
-        self.b.save(out)
+        // SAFETY: Guaranteed by the caller.
+        unsafe {
+            Durable::save(&raw const (*this).a, out)?;
+            Durable::save(&raw const (*this).b, out)
+        }
     }
 
     unsafe fn restore(slot: *mut Self, src: &mut Reader<'_>) -> Result<(), Error> {
@@ -159,6 +199,14 @@ where
         // SAFETY: Guaranteed by the caller.
         unsafe { slot.write(Join { a: restore_value(src)?, b: restore_value(src)? }) };
         Ok(())
+    }
+
+    unsafe fn attach(this: *mut Self) -> Result<(), Error> {
+        // SAFETY: Guaranteed by the caller.
+        unsafe {
+            Durable::attach(&raw mut (*this).a)?;
+            Durable::attach(&raw mut (*this).b)
+        }
     }
 }
 
@@ -170,15 +218,15 @@ pub struct JoinAll<F: Future>(Vec<MaybeDone<F>>);
 /// futures.
 pub fn join_all<F>(futures: impl IntoIterator<Item = F>) -> JoinAll<F>
 where
-    F: Future<Output: Durable> + Durable + Unpin,
+    F: Future<Output: Durable<Refs = Owned>> + Durable<Refs = Owned>,
 {
-    JoinAll(futures.into_iter().map(MaybeDone::Pending).collect())
+    JoinAll(futures.into_iter().map(MaybeDone::new).collect())
 }
 
 // See `Join`.
-impl<F: Future + Unpin> Unpin for JoinAll<F> {}
+impl<F: Future> Unpin for JoinAll<F> {}
 
-impl<F: Future + Unpin> Future for JoinAll<F> {
+impl<F: Future> Future for JoinAll<F> {
     type Output = Vec<F::Output>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -194,10 +242,18 @@ impl<F: Future + Unpin> Future for JoinAll<F> {
     }
 }
 
-unsafe impl<F: Future<Output: Durable> + Durable> Durable for JoinAll<F> {
-    fn save(&self, out: &mut Writer) -> Result<(), Error> {
-        out.write_array(self.0.len());
-        self.0.iter().try_for_each(|future| future.save(out))
+unsafe impl<F> Durable for JoinAll<F>
+where
+    F: Future<Output: Durable<Refs = Owned>> + Durable<Refs = Owned>,
+{
+    type Refs = Owned;
+
+    unsafe fn save(this: *const Self, out: &mut Writer) -> Result<(), Error> {
+        // SAFETY: Guaranteed by the caller.
+        let futures = unsafe { &(*this).0 };
+        out.write_array(futures.len());
+        // SAFETY: Guaranteed by the caller.
+        futures.iter().try_for_each(|future| unsafe { Durable::save(future, out) })
     }
 
     unsafe fn restore(slot: *mut Self, src: &mut Reader<'_>) -> Result<(), Error> {
@@ -208,5 +264,12 @@ unsafe impl<F: Future<Output: Durable> + Durable> Durable for JoinAll<F> {
             slot.write(JoinAll(futures?));
         }
         Ok(())
+    }
+
+    unsafe fn attach(this: *mut Self) -> Result<(), Error> {
+        // SAFETY: Guaranteed by the caller.
+        let futures = unsafe { &mut (*this).0 };
+        // SAFETY: Guaranteed by the caller.
+        futures.iter_mut().try_for_each(|future| unsafe { Durable::attach(future) })
     }
 }

@@ -2,6 +2,7 @@
 
 #![feature(durable_coroutines)]
 
+use std::pin::pin;
 use std::task::Poll;
 
 use durable::{Durable, Error, block_on, poll_once, restore_compatible_like, restore_like, save};
@@ -168,9 +169,10 @@ mod removed_state {
     }
 }
 
-fn snapshot(mut future: impl Future + Durable + Unpin) -> Vec<u8> {
+fn snapshot(future: impl Future + Durable) -> Vec<u8> {
+    let mut future = pin!(future);
     assert!(poll_once(&mut future).is_pending());
-    save(&future).unwrap()
+    save(future).unwrap()
 }
 
 #[test]
@@ -218,7 +220,7 @@ mod v3 {
 #[test]
 fn compatible_change() {
     let suspended = snapshot(v1::task("a".to_owned(), 3));
-    let start = save(&v1::task("a".to_owned(), 3)).unwrap();
+    let start = save(pin!(v1::task("a".to_owned(), 3))).unwrap();
     for snapshot in [suspended, start] {
         assert!(unsafe { restore_like(v3::task, &snapshot) }.is_err());
         let result = block_on(unsafe { restore_compatible_like(v3::task, &snapshot).unwrap() });

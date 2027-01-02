@@ -1,9 +1,9 @@
-#![feature(durable_coroutines, fn_traits, tuple_trait, unboxed_closures)]
+#![feature(durable_coroutines, tuple_trait, unboxed_closures)]
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use durable::{Durable, boxed, join, join_all, poll_once, restore_like, save};
+use durable::{Durable, Owned, boxed, join, join_all, poll_once, restore_like, save};
 use serde::{Deserialize, Serialize};
 
 /// A future that is pending for a number of times.
@@ -26,16 +26,14 @@ impl Future for Yield {
 
 /// Saves, drops and restores the future after each poll. Returns its output and how often it was
 /// suspended.
-fn run_with_restarts<Args, F>(
-    like: impl Fn<Args, Output = F> + Copy,
-    mut future: F,
-) -> (F::Output, u32)
+fn run_with_restarts<Args, F>(like: impl Fn<Args, Output = F> + Copy, future: F) -> (F::Output, u32)
 where
     Args: std::marker::Tuple,
-    F: Future + Durable + Unpin,
+    F: Future + Durable<Refs = Owned>,
 {
+    let mut future = Box::pin(future);
     for polls in 0.. {
-        let snapshot = save(&future).unwrap();
+        let snapshot = save(future.as_mut()).unwrap();
         drop(future);
         future = unsafe { restore_like(like, &snapshot).unwrap() };
         for len in 0..snapshot.len() {
@@ -51,11 +49,16 @@ where
 #[durable]
 async fn work(name: String, steps: u32) -> String {
     let mut log = name;
+    append(&mut log, steps).await;
+    log
+}
+
+#[durable]
+async fn append(log: &mut String, steps: u32) {
     for i in 0..steps {
         Yield(1).await;
         log.push_str(&i.to_string());
     }
-    log
 }
 
 #[durable]

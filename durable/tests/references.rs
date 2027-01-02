@@ -8,8 +8,8 @@ use std::pin::{Pin, pin};
 use std::task::{Context, Poll};
 
 use durable::{
-    DurablePinned, Error, block_on, block_on_pinned_with_checkpoints, poll_once, restore_in_place,
-    restore_pinned, restore_pinned_compatible, save_pinned,
+    Durable, Error, block_on, block_on_with_checkpoints, poll_once, restore, restore_compatible,
+    restore_in_place, save,
 };
 use serde::{Deserialize, Serialize};
 
@@ -46,14 +46,14 @@ struct Shop {
 }
 
 impl Shop {
-    #[durable(pinned)]
+    #[durable]
     async fn price(&self, name: &String) -> u32 {
         pause().await;
         self.log.set(self.log.get() + 1);
         self.prices[name.len() % 2]
     }
 
-    #[durable(pinned)]
+    #[durable]
     async fn checkout(&self, order: &mut Order) -> u32 {
         let mut sum = 0;
         let mut i = 0;
@@ -69,7 +69,7 @@ impl Shop {
         sum
     }
 
-    #[durable(pinned)]
+    #[durable]
     async fn process(&self, mut order: Order) -> Vec<String> {
         let sum = self.checkout(&mut order).await;
         let customer = &order.customer;
@@ -95,7 +95,7 @@ fn every_suspension_point() {
     assert_eq!(expected, ["Ann: 8", "5"]);
 
     let mut snapshots = Vec::new();
-    let result = block_on_pinned_with_checkpoints(pin!(shop.process(order())), |snapshot| {
+    let result = block_on_with_checkpoints(pin!(shop.process(order())), |snapshot| {
         snapshots.push(snapshot.to_vec());
         Ok::<_, Error>(())
     });
@@ -104,9 +104,8 @@ fn every_suspension_point() {
 
     for snapshot in snapshots {
         let other = self::shop();
-        let mut future =
-            unsafe { restore_pinned(other.process(Order::default()), &snapshot).unwrap() };
-        assert_eq!(save_pinned(future.as_mut()).unwrap(), snapshot);
+        let mut future = unsafe { restore(other.process(Order::default()), &snapshot).unwrap() };
+        assert_eq!(save(future.as_mut()).unwrap(), snapshot);
         assert_eq!(block_on(future), expected);
 
         let mut slot = pin!(MaybeUninit::uninit());
@@ -127,17 +126,17 @@ fn errors() {
     let shop = shop();
     let mut future = Box::pin(shop.process(order()));
     assert!(poll_once(&mut future).is_pending());
-    let snapshot = save_pinned(future.as_mut()).unwrap();
+    let snapshot = save(future.as_mut()).unwrap();
 
     for len in 0..snapshot.len() {
-        let result = unsafe { restore_pinned(shop.process(order()), &snapshot[..len]) };
+        let result = unsafe { restore(shop.process(order()), &snapshot[..len]) };
         assert!(matches!(result.err(), Some(Error::UnexpectedEnd)));
     }
     let long = [&snapshot[..], &[0]].concat();
-    let result = unsafe { restore_pinned(shop.process(order()), &long) };
+    let result = unsafe { restore(shop.process(order()), &long) };
     assert!(matches!(result.err(), Some(Error::TrailingBytes(1))));
     let mut other = order();
-    let result = unsafe { restore_pinned(shop.checkout(&mut other), &snapshot) };
+    let result = unsafe { restore(shop.checkout(&mut other), &snapshot) };
     assert!(matches!(result.err(), Some(Error::FunctionMismatch { .. })));
 
     // This one is still intact.
@@ -158,7 +157,7 @@ impl Serialize for Failing {
     }
 }
 
-#[durable(pinned)]
+#[durable]
 async fn fails(value: Failing) -> u32 {
     let mut before = 1;
     let r = &mut before;
@@ -172,14 +171,13 @@ async fn fails(value: Failing) -> u32 {
 fn usable_after_failed_save() {
     let mut future = Box::pin(fails(Failing(0)));
     assert!(poll_once(&mut future).is_pending());
-    assert!(matches!(save_pinned(future.as_mut()), Err(Error::Value { .. })));
+    assert!(matches!(save(future.as_mut()), Err(Error::Value { .. })));
     assert_eq!(block_on(future), 2);
 
     let mut future = Box::pin(fails(Failing(1)));
     assert!(poll_once(&mut future).is_pending());
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        save_pinned(future.as_mut()).is_ok()
-    }));
+    let result =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| save(future.as_mut()).is_ok()));
     assert!(result.is_err());
     assert_eq!(block_on(future), 3);
 }
@@ -187,7 +185,7 @@ fn usable_after_failed_save() {
 /// The same function in several versions.
 macro_rules! version {
     ($name:ident, |$pair:ident| $($body:tt)*) => {
-        #[durable(pinned, name = "versioned")]
+        #[durable(name = "versioned")]
         async fn $name($pair: (String, String), _unused: &u32) -> String {
             $($body)*
         }
@@ -216,12 +214,12 @@ version! { not_a_reference, |pair| {
     item + &pair.1
 }}
 
-fn changed<F: Future<Output = String> + DurablePinned>(future: F) -> Result<String, Error> {
+fn changed<F: Future<Output = String> + Durable>(future: F) -> Result<String, Error> {
     let pair = ("a".to_owned(), "b".to_owned());
     let mut original = pin!(v1(pair, &0));
     assert!(poll_once(&mut original).is_pending());
-    let snapshot = save_pinned(original)?;
-    unsafe { restore_pinned_compatible(future, &snapshot).map(block_on) }
+    let snapshot = save(original)?;
+    unsafe { restore_compatible(future, &snapshot).map(block_on) }
 }
 
 #[test]
