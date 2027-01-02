@@ -765,12 +765,21 @@ impl<'tcx> CheckAttrVisitor<'tcx> {
         }
     }
 
-    /// Checks that `#[durable]` is applied to an `async fn`.
+    /// Checks that `#[durable]` is applied to an `async fn`, an async block or an async closure.
     fn check_durable(&self, attr_span: Span, span: Span, hir_id: HirId, target: Target) {
-        // The attribute parser has already complained about everything that is not a function.
-        if matches!(target, Target::Fn | Target::Method(_))
-            && !self.tcx.asyncness(hir_id.owner).is_async()
-        {
+        let is_async = match target {
+            Target::Fn | Target::Method(_) => self.tcx.asyncness(hir_id.owner).is_async(),
+            Target::Closure => matches!(
+                self.tcx.hir_node(hir_id).expect_closure().kind,
+                hir::ClosureKind::Coroutine(hir::CoroutineKind::Desugared(
+                    hir::CoroutineDesugaring::Async,
+                    hir::CoroutineSource::Block,
+                )) | hir::ClosureKind::CoroutineClosure(hir::CoroutineDesugaring::Async)
+            ),
+            // The attribute parser has already complained about everything else.
+            _ => return,
+        };
+        if !is_async {
             self.dcx().emit_err(diagnostics::DurableNotAsync { attr_span, span });
         }
     }

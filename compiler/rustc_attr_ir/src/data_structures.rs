@@ -902,8 +902,8 @@ pub enum AttributeKind {
 
     /// Represents `#[durable]` and `#[durable(name = "...")]`.
     ///
-    /// Makes the coroutine of an `async fn` movable, and its future saveable between polls. The name
-    /// replaces the path of the function in saved futures.
+    /// Makes the coroutine of an `async fn`, an async block or an async closure movable, and its
+    /// future saveable between polls. The name replaces the path of the function in saved futures.
     Durable(Span, Option<Symbol>),
 
     /// Implementation detail of `#[eii]`

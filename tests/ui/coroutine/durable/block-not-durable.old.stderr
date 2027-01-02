@@ -1,0 +1,173 @@
+error[E0277]: the trait bound `NotDurable: Durable` is not satisfied in `{async block@$DIR/block-not-durable.rs:18:5: 18:10}`
+  --> $DIR/block-not-durable.rs:18:5
+   |
+LL |       async {
+   |       ^----
+   |       |
+   |  _____within this `{async block@$DIR/block-not-durable.rs:18:5: 18:10}`
+   | |
+LL | |         let value = NotDurable;
+LL | |         yield_now().await;
+LL | |         drop(value);
+LL | |     };
+   | |_____^ unsatisfied trait bound
+   |
+help: within `{async block@$DIR/block-not-durable.rs:18:5: 18:10}`, the trait `Durable` is not implemented for `NotDurable`
+  --> $DIR/block-not-durable.rs:14:1
+   |
+LL | struct NotDurable;
+   | ^^^^^^^^^^^^^^^^^
+note: future does not implement `Durable` as this value is used across an await
+  --> $DIR/block-not-durable.rs:20:21
+   |
+LL |         let value = NotDurable;
+   |             ----- has type `NotDurable` which does not implement `Durable`
+LL |         yield_now().await;
+   |                     ^^^^^ await occurs here, with `value` maybe used later
+
+error[E0277]: the trait bound `NotDurable: Durable` is not satisfied in `{async block@$DIR/block-not-durable.rs:28:5: 28:15}`
+  --> $DIR/block-not-durable.rs:28:5
+   |
+LL |       async move {
+   |       ^---------
+   |       |
+   |  _____within this `{async block@$DIR/block-not-durable.rs:28:5: 28:15}`
+   | |
+LL | |         drop(value);
+LL | |     };
+   | |_____^ unsatisfied trait bound
+   |
+help: within `{async block@$DIR/block-not-durable.rs:28:5: 28:15}`, the trait `Durable` is not implemented for `NotDurable`
+  --> $DIR/block-not-durable.rs:14:1
+   |
+LL | struct NotDurable;
+   | ^^^^^^^^^^^^^^^^^
+note: captured value does not implement `Durable`
+  --> $DIR/block-not-durable.rs:29:14
+   |
+LL |         drop(value);
+   |              ^^^^^ has type `NotDurable` which does not implement `Durable`
+
+error[E0277]: the trait bound `&String: Durable` is not satisfied in `{async block@$DIR/block-not-durable.rs:36:5: 36:10}`
+  --> $DIR/block-not-durable.rs:36:5
+   |
+LL |       async {
+   |       ^----
+   |       |
+   |  _____within this `{async block@$DIR/block-not-durable.rs:36:5: 36:10}`
+   | |
+LL | |         yield_now().await;
+LL | |         value.len()
+LL | |     };
+   | |_____^ unsatisfied trait bound
+   |
+   = help: within `{async block@$DIR/block-not-durable.rs:36:5: 36:10}`, the trait `Durable` is not implemented for `&String`
+help: the trait `Durable` is implemented for `String`
+  --> $DIR/auxiliary/durable_rt.rs:172:1
+   |
+LL | unsafe impl Durable for String {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required because it's used within this `async` block
+  --> $DIR/block-not-durable.rs:36:5
+   |
+LL |     async {
+   |     ^^^^^
+
+error[E0277]: the trait bound `T: Durable` is not satisfied in `{async block@$DIR/block-not-durable.rs:44:5: 44:15}`
+  --> $DIR/block-not-durable.rs:44:5
+   |
+LL |       async move {
+   |       ^---------
+   |       |
+   |  _____within this `{async block@$DIR/block-not-durable.rs:44:5: 44:15}`
+   | |
+LL | |         yield_now().await;
+LL | |         drop(x);
+LL | |     };
+   | |_____^ unsatisfied trait bound
+   |
+   = help: within `{async block@$DIR/block-not-durable.rs:44:5: 44:15}`, the trait `Durable` is not implemented for `T`
+note: captured value does not implement `Durable`
+  --> $DIR/block-not-durable.rs:46:14
+   |
+LL |         drop(x);
+   |              ^ has type `T` which does not implement `Durable`
+help: consider restricting type parameter `T` with trait `Durable`
+   |
+LL | fn generic<T: durable_rt::Durable>(x: T) {
+   |             +++++++++++++++++++++
+
+error[E0277]: the trait bound `{async block@$DIR/block-not-durable.rs:51:17: 51:22}: Durable` is not satisfied in `{async block@$DIR/block-not-durable.rs:53:5: 53:15}`
+  --> $DIR/block-not-durable.rs:53:5
+   |
+LL |       async move {
+   |       ^---------
+   |       |
+   |  _____within this `{async block@$DIR/block-not-durable.rs:53:5: 53:15}`
+   | |
+LL | |         inner.await;
+LL | |     };
+   | |_____^ unsatisfied trait bound
+   |
+   = help: within `{async block@$DIR/block-not-durable.rs:53:5: 53:15}`, the trait `Durable` is not implemented for `{async block@$DIR/block-not-durable.rs:51:17: 51:22}`
+note: future does not implement `Durable` as it awaits another future which does not implement `Durable`
+  --> $DIR/block-not-durable.rs:54:9
+   |
+LL |         inner.await;
+   |         ^^^^^ await occurs here on type `{async block@$DIR/block-not-durable.rs:51:17: 51:22}`, which does not implement `Durable`
+
+error[E0277]: the trait bound `NotDurable: Durable` is not satisfied in `{async closure body@$DIR/block-not-durable.rs:60:31: 62:6}`
+  --> $DIR/block-not-durable.rs:60:31
+   |
+LL |       async |value: NotDurable| {
+   |  _______________________________^
+LL | |         drop(value);
+LL | |     };
+   | |     ^
+   | |     |
+   | |_____unsatisfied trait bound
+   |       within this `{async closure body@$DIR/block-not-durable.rs:60:31: 62:6}`
+   |
+help: within `{async closure body@$DIR/block-not-durable.rs:60:31: 62:6}`, the trait `Durable` is not implemented for `NotDurable`
+  --> $DIR/block-not-durable.rs:14:1
+   |
+LL | struct NotDurable;
+   | ^^^^^^^^^^^^^^^^^
+note: captured value does not implement `Durable`
+  --> $DIR/block-not-durable.rs:60:12
+   |
+LL |     async |value: NotDurable| {
+   |            ^^^^^ has type `NotDurable` which does not implement `Durable`
+
+error[E0277]: the trait bound `&String: Durable` is not satisfied in `{async closure body@$DIR/block-not-durable.rs:68:14: 71:6}`
+  --> $DIR/block-not-durable.rs:68:14
+   |
+LL |       async || {
+   |  ______________^
+LL | |         yield_now().await;
+LL | |         value.len()
+LL | |     };
+   | |     ^
+   | |     |
+   | |_____unsatisfied trait bound
+   |       within this `{async closure body@$DIR/block-not-durable.rs:68:14: 71:6}`
+   |
+   = help: within `{async closure body@$DIR/block-not-durable.rs:68:14: 71:6}`, the trait `Durable` is not implemented for `&String`
+help: the trait `Durable` is implemented for `String`
+  --> $DIR/auxiliary/durable_rt.rs:172:1
+   |
+LL | unsafe impl Durable for String {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required because it's used within this `async` closure body
+  --> $DIR/block-not-durable.rs:68:14
+   |
+LL |       async || {
+   |  ______________^
+LL | |         yield_now().await;
+LL | |         value.len()
+LL | |     };
+   | |_____^
+
+error: aborting due to 7 previous errors
+
+For more information about this error, try `rustc --explain E0277`.

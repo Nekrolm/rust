@@ -30,13 +30,15 @@ use tracing::instrument;
 use crate::diagnostics;
 use crate::patch::MirPatch;
 
+mod captures;
 mod names;
 
+use captures::{captures, move_captures_to_locals};
 use names::Names;
 
 /// Computes which locals are initialized at the suspension points of `body`, if it is the body of a
 /// durable coroutine. This has to run on the MIR before drop elaboration. See
-/// [`guard_moved_contents`] for how it changes `body`.
+/// [`move_captures_to_locals`] and [`guard_moved_contents`] for how it changes `body`.
 #[instrument(level = "debug", skip(tcx, body), ret)]
 pub(crate) fn compute_durable_init_state<'tcx>(
     tcx: TyCtxt<'tcx>,
@@ -45,6 +47,8 @@ pub(crate) fn compute_durable_init_state<'tcx>(
     if body.coroutine.is_none() || !tcx.coroutine_is_durable(body.source.def_id()) {
         return None;
     }
+
+    let captures = move_captures_to_locals(tcx, body);
 
     // Drop elaboration does not care about types without drop glue. However, parts of them may have
     // been moved as well, so we have to track them here.
@@ -99,7 +103,7 @@ pub(crate) fn compute_durable_init_state<'tcx>(
         })
         .collect();
     guard_moved_contents(tcx, body, guards);
-    Some(DurableInitState { suspension_points, drop_flags })
+    Some(DurableInitState { suspension_points, drop_flags, captures })
 }
 
 /// What is known about a local at a suspension point.
@@ -738,7 +742,7 @@ pub(super) fn build_durable_layout<'tcx>(
     let mut variant_fields: IndexVec<VariantIdx, IndexVec<FieldIdx, DurableField>> =
         IndexVec::from_elem_n(IndexVec::new(), CoroutineArgs::RESERVED_VARIANTS);
 
-    let names = Names::new(tcx, body.source.def_id().expect_local());
+    let names = Names::new(tcx, body, &init_state.captures);
     let yield_spans: Vec<_> = suspending_blocks.iter().map(|(_, info)| info.span).collect();
     // The names of the reserved variants cannot be confused with those of functions.
     let mut variant_names: IndexVec<VariantIdx, Symbol> =
@@ -825,12 +829,12 @@ pub(super) fn build_durable_layout<'tcx>(
         body.tainted_by_errors = Some(guar);
     }
 
-    let upvar_names = tcx.closure_saved_names_of_captured_variables(body.source.def_id());
     let hash = names.source_hash();
     Some(DurableLayout {
         variant_fields,
         variant_names,
-        upvar_names: names::unique_names(upvar_names.iter().map(Symbol::to_string).collect()),
+        upvar_names: names.upvars(),
+        anonymous_name: names.anonymous_name(tcx),
         source_hash: [hash as u64, (hash >> 64) as u64],
     })
 }
@@ -881,8 +885,9 @@ pub(super) fn move_upvars_to_unresumed<'tcx>(
     layout.storage_conflicts = storage_conflicts;
 }
 
-/// The desugaring of `async fn` moves all upvars into locals before it runs any code of the user, so
-/// there is no need to save them in suspended states. This makes sure that it stays like that.
+/// All upvars are moved into locals before any code of the user runs, so there is no need to save them
+/// in suspended states. The desugaring of `async fn` and async closures does this for arguments, and
+/// [`move_captures_to_locals`] for everything else. This makes sure that it stays like that.
 fn assert_upvars_unused_while_suspended<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) {
     struct UpvarUses<'a, 'tcx> {
         tcx: TyCtxt<'tcx>,
